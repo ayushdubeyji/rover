@@ -282,6 +282,19 @@
         <div id="status-badge" class="badge offline">DISCONNECTED</div>
     </header>
 
+    <!-- Physical Hardware & Geometric Specifications Bar -->
+    <div id="vehicle-specs-bar" style="display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; justify-content: center; background: rgba(15, 23, 42, 0.75); border: 1px solid var(--border); border-radius: 8px; padding: 6px 14px; margin: 0 16px 12px 16px; font-size: 0.72rem; color: #94a3b8; font-family: monospace;">
+        <span><strong style="color: #38bdf8;">Chassis:</strong> 200 × 155 mm</span>
+        <span><strong style="color: #38bdf8;">Wheelbase:</strong> 170 mm</span>
+        <span><strong style="color: #38bdf8;">Track:</strong> 138 mm</span>
+        <span><strong style="color: #38bdf8;">Wheels:</strong> Ø67 × 35.3 mm</span>
+        <span><strong style="color: #38bdf8;">Clearance:</strong> 11 mm</span>
+        <span><strong style="color: #10b981;">Sensors Height:</strong> 94 mm</span>
+        <span><strong style="color: #10b981;">ToF Array:</strong> 5x VL53L0X (FL/FR/RL/RR ±69.6, ±80mm + Pan/Tilt)</span>
+        <span><strong style="color: #f59e0b;">Ultrasonic:</strong> 2x Lateral (L/R ±51.5mm, ±90°)</span>
+        <span><strong style="color: #a855f7;">Controller:</strong> RP2040 DIP-40 + ESP32-C3</span>
+    </div>
+
     <main class="dashboard-grid">
         <!-- Card 1: Driving Mode Selector & Gimbal -->
         <div class="card">
@@ -299,7 +312,7 @@
                 <button class="btn-mode" data-mode="9" onclick="setMode(9)" style="border-color: #f59e0b; color: #f59e0b;">9. Full Auto (VFH+)</button>
             </div>
             <div style="margin-top: 8px; display: flex; justify-content: space-between; align-items: center;">
-                <span style="font-size: 0.78rem; color: #94a3b8;">Crash Protection (Front 0° & Rear 180° ToF)</span>
+                <span style="font-size: 0.78rem; color: #94a3b8;">Crash Protection (5x ToF + 2x Ultrasonic)</span>
                 <button id="btn-crash-prot" onclick="toggleCrashProt()" style="background: rgba(16, 185, 129, 0.2); color: #10b981; border: 1px solid #10b981; padding: 4px 10px; border-radius: 4px; font-size: 0.75rem; font-weight: bold; cursor: pointer;">ON (ALL MODES)</button>
             </div>
 
@@ -316,11 +329,11 @@
             <!-- Pan / Tilt Controls -->
             <div class="card-title" style="margin-top: 10px;">Gimbal Servos</div>
             <div class="slider-group">
-                <label><span>Pan: GP16</span><span id="pan-val">1500 us</span></label>
+                <label><span>Pan: GP4</span><span id="pan-val">1500 us</span></label>
                 <input type="range" id="pan-slider" min="1000" max="2000" value="1500" oninput="updateGimbal()">
             </div>
             <div class="slider-group">
-                <label><span>Tilt: GP17</span><span id="tilt-val">1500 us</span></label>
+                <label><span>Tilt: GP5</span><span id="tilt-val">1500 us</span></label>
                 <input type="range" id="tilt-slider" min="1000" max="2000" value="1500" oninput="updateGimbal()">
             </div>
         </div>
@@ -416,8 +429,8 @@
                     <div class="stat-label">Fused Yaw / Mag</div>
                 </div>
                 <div class="stat-box">
-                    <div class="stat-value" id="val-range">Front: -- Rear: --</div>
-                    <div class="stat-label">Range Sensors</div>
+                    <div class="stat-value" id="val-range">FL:-- FR:-- RL:-- RR:-- | L:-- R:--</div>
+                    <div class="stat-label">Range Sensors (5x ToF + 2x US)</div>
                 </div>
                 <div class="stat-box">
                     <div class="stat-value" id="val-motors">0, 0, 0, 0</div>
@@ -436,14 +449,20 @@
             <canvas id="compass-canvas"></canvas>
         </div>
 
-        <!-- Card 3.5: Pi 3B+ 5MP Optical Feed & UART Link HUD -->
+        <!-- Card 3.5: Arducam IMX519 Pan-Tilt Feed & Link HUD -->
         <div class="card" id="card-pi-cam">
             <div class="card-title" style="display: flex; justify-content: space-between; align-items: center; cursor: pointer;" onclick="togglePiCamCard()">
                 <div style="display: flex; align-items: center; gap: 8px;">
                     <span id="picam-status-dot" style="display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: #ef4444; box-shadow: 0 0 8px #ef4444;"></span>
-                    <span>Pi 3B+ 5MP Feed & UART</span>
+                    <span>Arducam IMX519 Pan-Tilt Feed & Link</span>
                 </div>
                 <div style="display: flex; align-items: center; gap: 8px;">
+                    <select id="cam-res-select" onclick="event.stopPropagation()" onchange="changeCamResolution(this.value)" style="background: rgba(15,23,42,0.9); color: #38bdf8; border: 1px solid #334155; border-radius: 4px; padding: 2px 6px; font-size: 0.70rem; outline: none; cursor: pointer;">
+                        <option value="640x480">640x480 (VGA 60FPS)</option>
+                        <option value="1280x720" selected>1280x720 (720p HD)</option>
+                        <option value="1920x1080">1920x1080 (1080p FHD)</option>
+                        <option value="2328x1748">2328x1748 (16MP Native)</option>
+                    </select>
                     <span id="picam-badge" class="badge offline" style="font-size: 0.7rem; padding: 2px 8px;">OFFLINE</span>
                     <button id="picam-fs-btn" title="Toggle Fullscreen FPV" onclick="togglePiCamFullscreen(event)" style="background: none; border: none; color: var(--text-dim); font-size: 0.85rem; cursor: pointer; padding: 2px 4px;">⛶</button>
                     <button id="picam-collapse-btn" style="background: none; border: none; color: var(--text-dim); font-size: 0.85rem; cursor: pointer;">▼</button>
@@ -1174,10 +1193,14 @@
         let trailLine = null;
         let lastTrailX = 9999, lastTrailZ = 9999;
 
-        // Obstacle visualization meshes
+        // Obstacle visualization meshes (5x ToF + 2x Ultrasonic)
+        let usLeftCone = null, usLeftDisc = null;
+        let usRightCone = null, usRightDisc = null;
+        let tofFLRay = null, tofFRRay = null;
+        let tofRLRay = null, tofRRRay = null;
+        let tofPTRay = null;
         let usCone = null, usDisc = null;
-        let tofLRay = null, tofLDisc = null;
-        let tofRRay = null, tofRDisc = null;
+        let tofLRay = null, tofRRay = null;
         let radarConeMesh = null, radarTargetMesh = null;
         let doaArrow = null;
 
@@ -1378,14 +1401,13 @@
             const mapDotCloud = new THREE.Points(mapDotGeo, mapDotMat);
             scene.add(mapDotCloud);
 
-            // Rolling sensor filters for outlier rejection
-            const tofLHistory = [];
-            const tofRHistory = [];
-            const ultraHistory = [];
+            // Rolling sensor filters for outlier rejection (5x ToF + 2x Ultrasonic)
+            const tofFLHistory = [], tofFRHistory = [], tofRLHistory = [], tofRRHistory = [], tofPTHistory = [];
+            const usLHistory = [], usRHistory = [];
             const HIST_SIZE = 5;
 
-            function filterSensorDist(history, rawDistMm) {
-                if (!rawDistMm || rawDistMm < 30 || rawDistMm > 1800) return null;
+            function filterSensorDist(history, rawDistMm, minMm = 30, maxMm = 1800) {
+                if (!rawDistMm || rawDistMm < minMm || rawDistMm > maxMm) return null;
                 history.push(rawDistMm);
                 if (history.length > HIST_SIZE) history.shift();
                 if (history.length < 2) return rawDistMm / 1000.0;
@@ -1400,39 +1422,58 @@
             const dummyMatrix = new THREE.Matrix4();
             let confirmedWallCount = 0;
 
-            function update3DMapFromSensors(rPosX, rPosZ, rYaw, rawTofL, rawTofR, rawUltra) {
+            function update3DMapFromSensors(rPosX, rPosZ, rYaw, rawTofL, rawTofR, rawUltra, extraSensors) {
                 const now = performance.now();
-                const dL = filterSensorDist(tofLHistory, rawTofL);
-                const dR = filterSensorDist(tofRHistory, rawTofR);
-                const dU = filterSensorDist(ultraHistory, rawUltra);
-
                 const fwdX = -Math.sin(rYaw), fwdZ = -Math.cos(rYaw);
                 const rightX = Math.cos(rYaw), rightZ = -Math.sin(rYaw);
 
-                const hitsToProcess = [];
+                let rawFL = rawTofL, rawFR = rawTofL, rawRL = rawTofR, rawRR = rawTofR, rawPT = 0;
+                let rawUsL = rawUltra, rawUsR = rawUltra;
+                let ptPanRad = 0.0;
 
-                // Front ToF: mount at 11cm fwd (0 deg)
-                if (dL !== null && dL >= 0.03 && dL <= 1.5) {
-                    const mX = rPosX + fwdX * 0.110;
-                    const mZ = rPosZ + fwdZ * 0.110;
-                    hitsToProcess.push({
-                        mX, mZ,
-                        hX: mX + fwdX * dL,
-                        hZ: mZ + fwdZ * dL,
-                        dist: dL
-                    });
+                if (extraSensors && typeof extraSensors === 'object') {
+                    if (extraSensors.fl !== undefined) rawFL = extraSensors.fl;
+                    if (extraSensors.fr !== undefined) rawFR = extraSensors.fr;
+                    if (extraSensors.rl !== undefined) rawRL = extraSensors.rl;
+                    if (extraSensors.rr !== undefined) rawRR = extraSensors.rr;
+                    if (extraSensors.pt !== undefined) rawPT = extraSensors.pt;
+                    if (extraSensors.usL !== undefined) rawUsL = extraSensors.usL;
+                    if (extraSensors.usR !== undefined) rawUsR = extraSensors.usR;
+                    if (extraSensors.panRad !== undefined) ptPanRad = extraSensors.panRad;
                 }
 
-                // Rear ToF: mount at 10cm rear (180 deg)
-                if (dR !== null && dR >= 0.03 && dR <= 1.5) {
-                    const mX = rPosX - fwdX * 0.100;
-                    const mZ = rPosZ - fwdZ * 0.100;
-                    hitsToProcess.push({
-                        mX, mZ,
-                        hX: mX - fwdX * dR,
-                        hZ: mZ - fwdZ * dR,
-                        dist: dR
-                    });
+                const dFL = filterSensorDist(tofFLHistory, rawFL, 30, 1500);
+                const dFR = filterSensorDist(tofFRHistory, rawFR, 30, 1500);
+                const dRL = filterSensorDist(tofRLHistory, rawRL, 30, 1500);
+                const dRR = filterSensorDist(tofRRHistory, rawRR, 30, 1500);
+                const dPT = filterSensorDist(tofPTHistory, rawPT, 30, 1500);
+                const dUsL = filterSensorDist(usLHistory, rawUsL, 40, 2500);
+                const dUsR = filterSensorDist(usRHistory, rawUsR, 40, 2500);
+
+                const sensorConfigs = [
+                    { d: dFL, bx: -0.0696, bz: 0.0800, angRad: 0.0 },              // FL ToF: 0 deg
+                    { d: dFR, bx: +0.0696, bz: 0.0800, angRad: 0.0 },              // FR ToF: 0 deg
+                    { d: dRL, bx: -0.0696, bz: -0.0800, angRad: 3 * Math.PI / 4 }, // RL ToF: +135 deg
+                    { d: dRR, bx: +0.0696, bz: -0.0800, angRad: -3 * Math.PI / 4 },// RR ToF: -135 deg
+                    { d: dPT, bx: 0.0, bz: 0.0800, angRad: ptPanRad },              // PT ToF: 0 + pan
+                    { d: dUsL, bx: -0.0515, bz: 0.0, angRad: Math.PI / 2 },        // US Left: +90 deg
+                    { d: dUsR, bx: +0.0515, bz: 0.0, angRad: -Math.PI / 2 }        // US Right: -90 deg
+                ];
+
+                const hitsToProcess = [];
+                for (const cfg of sensorConfigs) {
+                    if (cfg.d !== null && cfg.d >= 0.03) {
+                        const mX = rPosX + cfg.bx * rightX + cfg.bz * fwdX;
+                        const mZ = rPosZ + cfg.bx * rightZ + cfg.bz * fwdZ;
+                        const dirX = fwdX * Math.cos(cfg.angRad) - rightX * Math.sin(cfg.angRad);
+                        const dirZ = fwdZ * Math.cos(cfg.angRad) - rightZ * Math.sin(cfg.angRad);
+                        hitsToProcess.push({
+                            mX, mZ,
+                            hX: mX + dirX * cfg.d,
+                            hZ: mZ + dirZ * cfg.d,
+                            dist: cfg.d
+                        });
+                    }
                 }
 
                 for (const hit of hitsToProcess) {
@@ -1610,37 +1651,146 @@
             compassRing.position.y = 0.008;
             roverMesh.add(compassRing);
 
-            // --- Obstacle Visualization Sensors ---
-            // 1. Ultrasonic Sensor Cone (Front Center)
-            const usConeGeo = new THREE.ConeGeometry(0.18, 0.6, 16, 1, true);
-            usConeGeo.rotateX(-Math.PI / 2);
-            usConeGeo.translate(0, 0, -0.3);
-            const usConeMat = new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.22, wireframe: true });
-            usCone = new THREE.Mesh(usConeGeo, usConeMat);
-            usCone.position.set(0, 0.12, -0.11); // 11cm from centre at front (0 deg)
-            roverMesh.add(usCone);
+            // High-precision procedural 3D Mecanum Rover (200mm x 155mm x 11mm clearance)
+            const proceduralRoverGroup = new THREE.Group();
+            proceduralRoverGroup.name = 'proceduralRoverModel';
 
-            const usDiscGeo = new THREE.RingGeometry(0.02, 0.12, 16);
-            const usDiscMat = new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.65, side: THREE.DoubleSide });
-            usDisc = new THREE.Mesh(usDiscGeo, usDiscMat);
-            usDisc.position.set(0, 0.12, -0.6);
-            roverMesh.add(usDisc);
+            // 1. Chassis Body (200mm L x 155mm W x 25mm H)
+            const chassisGeo = new THREE.BoxGeometry(0.155, 0.025, 0.200);
+            const chassisMat = new THREE.MeshStandardMaterial({
+                color: 0x1e293b,
+                metalness: 0.8,
+                roughness: 0.25
+            });
+            const chassisMesh = new THREE.Mesh(chassisGeo, chassisMat);
+            chassisMesh.position.set(0, 0.011 + 0.0125, 0);
+            chassisMesh.castShadow = true;
+            chassisMesh.receiveShadow = true;
+            proceduralRoverGroup.add(chassisMesh);
 
-            // 2. Dual ToF Beams (Front 0° & Rear 180°, on chassis centerline)
-            const tofGeo = new THREE.CylinderGeometry(0.004, 0.004, 0.5, 8);
+            // 2. Chassis Top Plate with Glowing Neon Accents
+            const topPlateGeo = new THREE.BoxGeometry(0.135, 0.004, 0.180);
+            const topPlateMat = new THREE.MeshStandardMaterial({
+                color: 0x0f172a,
+                metalness: 0.9,
+                roughness: 0.2
+            });
+            const topPlateMesh = new THREE.Mesh(topPlateGeo, topPlateMat);
+            topPlateMesh.position.set(0, 0.011 + 0.025 + 0.002, 0);
+            proceduralRoverGroup.add(topPlateMesh);
+
+            // 3. Four Mecanum Wheels (Diameter 67mm, Width 35.3mm, Wheelbase 170mm, Track 138mm)
+            const wheelRadius = 0.0335;
+            const wheelWidth = 0.0353;
+            const wheelGeo = new THREE.CylinderGeometry(wheelRadius, wheelRadius, wheelWidth, 24);
+            wheelGeo.rotateZ(Math.PI / 2); // Axis along X
+            const wheelMat = new THREE.MeshStandardMaterial({
+                color: 0x0284c7,
+                metalness: 0.7,
+                roughness: 0.3
+            });
+            const treadMat = new THREE.MeshStandardMaterial({
+                color: 0x38bdf8,
+                wireframe: true
+            });
+
+            const wheelOffsets = [
+                { name: 'FL', x: -0.069, z: -0.085 },
+                { name: 'FR', x:  0.069, z: -0.085 },
+                { name: 'RL', x: -0.069, z:  0.085 },
+                { name: 'RR', x:  0.069, z:  0.085 }
+            ];
+
+            wheelOffsets.forEach(pos => {
+                const wHub = new THREE.Mesh(wheelGeo, wheelMat);
+                wHub.position.set(pos.x, wheelRadius, pos.z);
+                wHub.castShadow = true;
+                const wTread = new THREE.Mesh(wheelGeo, treadMat);
+                wHub.add(wTread);
+                proceduralRoverGroup.add(wHub);
+            });
+
+            // 4. Pan-Tilt Arducam IMX519 Mast
+            const mastGeo = new THREE.CylinderGeometry(0.008, 0.008, 0.045, 12);
+            const mastMat = new THREE.MeshStandardMaterial({ color: 0x475569, metalness: 0.6, roughness: 0.4 });
+            const mastMesh = new THREE.Mesh(mastGeo, mastMat);
+            mastMesh.position.set(0, 0.011 + 0.025 + 0.0225, -0.040);
+            proceduralRoverGroup.add(mastMesh);
+
+            const camHeadGeo = new THREE.BoxGeometry(0.028, 0.028, 0.022);
+            const camHeadMat = new THREE.MeshStandardMaterial({ color: 0x0284c7, metalness: 0.5, roughness: 0.3 });
+            const camHeadMesh = new THREE.Mesh(camHeadGeo, camHeadMat);
+            camHeadMesh.position.set(0, 0.011 + 0.025 + 0.045 + 0.014, -0.040);
+            
+            const lensGeo = new THREE.CylinderGeometry(0.007, 0.007, 0.010, 16);
+            lensGeo.rotateX(Math.PI / 2);
+            const lensMat = new THREE.MeshStandardMaterial({ color: 0x10b981, roughness: 0.1 });
+            const lensMesh = new THREE.Mesh(lensGeo, lensMat);
+            lensMesh.position.set(0, 0, -0.012);
+            camHeadMesh.add(lensMesh);
+            proceduralRoverGroup.add(camHeadMesh);
+
+            roverMesh.add(proceduralRoverGroup);
+
+
+            // --- Obstacle Visualization Sensors (5x ToF + 2x Ultrasonic) ---
+            // 1. Dual Lateral Ultrasonic Sensor Cones (Left +90° & Right -90°, height 94mm)
+            const makeUsConeMesh = (xPos, rotY) => {
+                const group = new THREE.Group();
+                const coneGeo = new THREE.ConeGeometry(0.16, 0.5, 16, 1, true);
+                coneGeo.rotateX(-Math.PI / 2);
+                coneGeo.translate(0, 0, -0.25);
+                const coneMat = new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.22, wireframe: true });
+                const cone = new THREE.Mesh(coneGeo, coneMat);
+
+                const discGeo = new THREE.RingGeometry(0.02, 0.10, 16);
+                const discMat = new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.65, side: THREE.DoubleSide });
+                const disc = new THREE.Mesh(discGeo, discMat);
+                disc.position.z = -0.5;
+
+                group.add(cone);
+                group.add(disc);
+                group.position.set(xPos, 0.094, 0.0);
+                group.rotation.y = rotY;
+                return { group, cone, disc };
+            };
+
+            const usLObj = makeUsConeMesh(-0.0515, Math.PI / 2);  // Left lateral (+90 deg)
+            usLeftCone = usLObj.cone;
+            usLeftDisc = usLObj.disc;
+            roverMesh.add(usLObj.group);
+
+            const usRObj = makeUsConeMesh(+0.0515, -Math.PI / 2); // Right lateral (-90 deg)
+            usRightCone = usRObj.cone;
+            usRightDisc = usRObj.disc;
+            roverMesh.add(usRObj.group);
+
+            usCone = usLeftCone;
+            usDisc = usLeftDisc;
+
+            // 2. 5x VL53L0X ToF Beams (FL, FR, RL, RR, Pan-Tilt)
+            const tofGeo = new THREE.CylinderGeometry(0.0035, 0.0035, 0.5, 8);
             tofGeo.rotateX(-Math.PI / 2);
             tofGeo.translate(0, 0, -0.25);
-            const tofMatL = new THREE.MeshBasicMaterial({ color: 0x10b981, transparent: true, opacity: 0.6 });
-            tofLRay = new THREE.Mesh(tofGeo, tofMatL);
-            tofLRay.position.set(0.0, 0.10, -0.110);
-            tofLRay.rotation.y = 0.0;
-            roverMesh.add(tofLRay);
 
-            const tofMatR = new THREE.MeshBasicMaterial({ color: 0x10b981, transparent: true, opacity: 0.6 });
-            tofRRay = new THREE.Mesh(tofGeo.clone(), tofMatR);
-            tofRRay.position.set(0.0, 0.10, 0.100);
-            tofRRay.rotation.y = Math.PI;
-            roverMesh.add(tofRRay);
+            const createTofRay = (x, y, z, rotY) => {
+                const mat = new THREE.MeshBasicMaterial({ color: 0x10b981, transparent: true, opacity: 0.65 });
+                const mesh = new THREE.Mesh(tofGeo.clone(), mat);
+                mesh.position.set(x, y, z);
+                mesh.rotation.y = rotY;
+                roverMesh.add(mesh);
+                return mesh;
+            };
+
+            tofFLRay = createTofRay(-0.0696, 0.094, -0.080, 0.0);                 // FL ToF: 0 deg
+            tofFRRay = createTofRay(+0.0696, 0.094, -0.080, 0.0);                 // FR ToF: 0 deg
+            tofRLRay = createTofRay(-0.0696, 0.094, +0.080, 3 * Math.PI / 4);     // RL ToF: +135 deg
+            tofRRRay = createTofRay(+0.0696, 0.094, +0.080, -3 * Math.PI / 4);    // RR ToF: -135 deg
+            tofPTRay = createTofRay(0.0, 0.125, -0.080, 0.0);                     // Pan-Tilt ToF
+            tofPTRay.rotation.order = 'YXZ';
+
+            tofLRay = tofFLRay;
+            tofRRay = tofRLRay;
 
             // 3. HLK-LD2402 24GHz Radar ±60° Field of View Cone & Target Indicator
             const radarConeGeo = new THREE.RingGeometry(0.08, 2.0, 32, 1, Math.PI / 2 - Math.PI / 3, 2 * Math.PI / 3);
@@ -1714,6 +1864,10 @@
                         }
                     });
 
+                    const proc = roverMesh.getObjectByName('proceduralRoverModel');
+                    if (proc) {
+                        proc.visible = false;
+                    }
                     roverMesh.add(modelWrapper);
                     statusEl.textContent = '3D Digital Twin Active (Real PBR Rover)';
                     statusEl.style.color = '#10b981';
@@ -1823,30 +1977,53 @@
                 // Real-Time Simulator Kinematics Engine
                 const timeSinceTelem = now - lastTelemTime;
                 if (simMode && timeSinceTelem > 1200) {
-                    // Calculate simulated obstacle proximity for the 3 sensors (0° US, +33° Left ToF, -33° Right ToF)
-                    let minUsDist = 2.0;
-                    let minTofLDist = 2.0;
-                    let minTofRDist = 2.0;
+                    // Calculate simulated obstacle proximity for 5x ToF + 2x Ultrasonic sensors
+                    let simTofFL = 2.0, simTofFR = 2.0, simTofRL = 2.0, simTofRR = 2.0, simTofPT = 2.0;
+                    let simUsL = 2.5, simUsR = 2.5;
 
                     if (typeof arenaObstacles !== 'undefined') {
                         const frontX = -Math.sin(simYaw), frontZ = -Math.cos(simYaw);
-                        const leftAng = simYaw + 0.57596, leftX = -Math.sin(leftAng), leftZ = -Math.cos(leftAng);
-                        const rightAng = simYaw - 0.57596, rightX = -Math.sin(rightAng), rightZ = -Math.cos(rightAng);
+                        const rightX = Math.cos(simYaw), rightZ = -Math.sin(simYaw);
+                        const rearX = Math.sin(simYaw), rearZ = Math.cos(simYaw);
 
-                        for (const obs of arenaObstacles) {
-                            const ox = obs.x - simPosX, oz = obs.z - simPosZ;
-                            const distToCenter = Math.hypot(ox, oz);
-                            const surfaceDist = Math.max(0.04, distToCenter - obs.r);
+                        // Ray directions in arena world frame
+                        const dirFL = { x: frontX, z: frontZ };
+                        const dirFR = { x: frontX, z: frontZ };
+                        const dirPT = { x: frontX, z: frontZ };
+                        // RL (+135 deg from fwd)
+                        const angRL = simYaw + 3 * Math.PI / 4;
+                        const dirRL = { x: -Math.sin(angRL), z: -Math.cos(angRL) };
+                        // RR (-135 deg from fwd)
+                        const angRR = simYaw - 3 * Math.PI / 4;
+                        const dirRR = { x: -Math.sin(angRR), z: -Math.cos(angRR) };
+                        // Left US (+90 deg)
+                        const dirUsL = { x: -rightX, z: -rightZ };
+                        // Right US (-90 deg)
+                        const dirUsR = { x: rightX, z: rightZ };
 
-                            const dotFront = (ox * frontX + oz * frontZ) / (distToCenter || 1);
-                            if (dotFront > 0.75 && surfaceDist < minUsDist) minUsDist = surfaceDist;
+                        const checkRay = (origBx, origBz, dir, maxDist, threshold = 0.85) => {
+                            let minD = maxDist;
+                            const origWorldX = simPosX + origBx * rightX + origBz * frontX;
+                            const origWorldZ = simPosZ + origBx * rightZ + origBz * frontZ;
+                            for (const obs of arenaObstacles) {
+                                const ox = obs.x - origWorldX, oz = obs.z - origWorldZ;
+                                const distToCenter = Math.hypot(ox, oz);
+                                const surfaceDist = Math.max(0.04, distToCenter - obs.r);
+                                const dot = (ox * dir.x + oz * dir.z) / (distToCenter || 1);
+                                if (dot > threshold && surfaceDist < minD) {
+                                    minD = surfaceDist;
+                                }
+                            }
+                            return minD;
+                        };
 
-                            const dotL = (ox * leftX + oz * leftZ) / (distToCenter || 1);
-                            if (dotL > 0.85 && surfaceDist < minTofLDist) minTofLDist = surfaceDist;
-
-                            const dotR = (ox * rightX + oz * rightZ) / (distToCenter || 1);
-                            if (dotR > 0.85 && surfaceDist < minTofRDist) minTofRDist = surfaceDist;
-                        }
+                        simTofFL = checkRay(-0.0696, 0.080, dirFL, 2.0, 0.88);
+                        simTofFR = checkRay(+0.0696, 0.080, dirFR, 2.0, 0.88);
+                        simTofPT = checkRay(0.0, 0.080, dirPT, 2.0, 0.88);
+                        simTofRL = checkRay(-0.0696, -0.080, dirRL, 2.0, 0.88);
+                        simTofRR = checkRay(+0.0696, -0.080, dirRR, 2.0, 0.88);
+                        simUsL = checkRay(-0.0515, 0.0, dirUsL, 2.5, 0.78);
+                        simUsR = checkRay(+0.0515, 0.0, dirUsR, 2.5, 0.78);
                     }
 
                     let cmdVx = vx; // forward/back [-1..+1]
@@ -1877,18 +2054,23 @@
                         }
                     }
 
-                    // Universal Crash Protection across all modes
-                    if (crashProtOn && cmdVx > 0) {
-                        const tofCorrob = (minTofLDist < 0.65 || minTofRDist < 0.65);
-                        const sF = tofCorrob ? Math.max(0, Math.min(1, (minUsDist - 0.22) / (0.48 - 0.22))) : 1.0;
-                        const sL = Math.max(0, Math.min(1, (minTofLDist - 0.20) / (0.44 - 0.20)));
-                        const sR = Math.max(0, Math.min(1, (minTofRDist - 0.20) / (0.44 - 0.20)));
-                        const origVx = cmdVx;
-                        cmdVx *= Math.min(sF, sL, sR);
-                        if (sL < 0.85 || sR < 0.85) {
-                            const deflect = (sR - sL) * 0.5 * origVx;
-                            if (activeMode === 3 || activeMode === 7) cmdVz += deflect;
-                            else cmdVy += deflect;
+                    // Universal Multi-Sensor Crash Protection across all modes
+                    if (crashProtOn) {
+                        if (cmdVx > 0) {
+                            const minFwd = Math.min(simTofFL, simTofFR, simTofPT);
+                            if (minFwd < 0.18) cmdVx = 0.0;
+                            else if (minFwd < 0.45) cmdVx *= (minFwd - 0.18) / (0.45 - 0.18);
+                        } else if (cmdVx < 0) {
+                            const minRear = Math.min(simTofRL, simTofRR);
+                            if (minRear < 0.18) cmdVx = 0.0;
+                            else if (minRear < 0.45) cmdVx *= (minRear - 0.18) / (0.45 - 0.18);
+                        }
+                        if (cmdVy < 0 && simUsL < 0.35) { // Strafe left
+                            if (simUsL <= 0.14) cmdVy = 0.0;
+                            else cmdVy *= (simUsL - 0.14) / (0.35 - 0.14);
+                        } else if (cmdVy > 0 && simUsR < 0.35) { // Strafe right
+                            if (simUsR <= 0.14) cmdVy = 0.0;
+                            else cmdVy *= (simUsR - 0.14) / (0.35 - 0.14);
                         }
                     }
 
@@ -1916,23 +2098,21 @@
                         roverMesh.rotation.y = simYaw;
                     }
 
-                    // Update sensor visual cones
-                    if (usCone && usDisc) {
-                        usCone.scale.set(minUsDist, minUsDist, minUsDist);
-                        usDisc.position.z = -0.16 - minUsDist * 0.6;
-                        const isWarn = minUsDist < 0.45;
-                        const isCrit = minUsDist < 0.22;
-                        const col = isCrit ? 0xef4444 : (isWarn ? 0xf59e0b : 0x38bdf8);
-                        usCone.material.color.setHex(col);
-                        usDisc.material.color.setHex(col);
-                    }
+                    // Update sensor visual cones & beams in Simulator Mode
+                    updateUsCone(usLeftCone, usLeftDisc, simUsL * 1000);
+                    updateUsCone(usRightCone, usRightDisc, simUsR * 1000);
+                    updateTofBeam(tofFLRay, simTofFL * 1000);
+                    updateTofBeam(tofFRRay, simTofFR * 1000);
+                    updateTofBeam(tofRLRay, simTofRL * 1000);
+                    updateTofBeam(tofRRRay, simTofRR * 1000);
+                    updateTofBeam(tofPTRay, simTofPT * 1000);
 
                     // Update HUD indicators
                     const hdDeg = (((-simYaw * 180 / Math.PI) % 360) + 360) % 360;
                     if (valPosEl) valPosEl.innerText = `X:${simPosX.toFixed(2)} Y:${(-simPosZ).toFixed(2)}m`;
                     if (hudPosEl) hudPosEl.innerText = `X: ${simPosX.toFixed(2)}m Y: ${(-simPosZ).toFixed(2)}m`;
                     if (hudYawEl) hudYawEl.textContent = `Y:${hdDeg.toFixed(1)}° P:0.0° R:0.0°`;
-                    if (valRangeEl) valRangeEl.innerText = `Front:${Math.round(minTofLDist * 100)} Rear:${Math.round(minTofRDist * 100)}cm`;
+                    if (valRangeEl) valRangeEl.innerText = `FL:${Math.round(simTofFL * 100)} FR:${Math.round(simTofFR * 100)} RL:${Math.round(simTofRL * 100)} RR:${Math.round(simTofRR * 100)} | L:${Math.round(simUsL * 100)} R:${Math.round(simUsR * 100)}cm [SIM]`;
                     const elYaw = document.getElementById('val-yaw');
                     if (elYaw) elYaw.innerText = hdDeg.toFixed(1) + '°';
 
@@ -1941,8 +2121,14 @@
                         drawCompass(hdDeg * Math.PI / 180.0, hdDeg * Math.PI / 180.0);
                     }
 
-                    // Dynamically map walls in simulator mode
-                    update3DMapFromSensors(simPosX, simPosZ, simYaw, minTofLDist * 1000, minTofRDist * 1000, minUsDist * 1000);
+                    // Dynamically map walls in simulator mode with all 7 sensors
+                    update3DMapFromSensors(simPosX, simPosZ, simYaw, simTofFL * 1000, simTofRL * 1000, simUsL * 1000, {
+                        fl: simTofFL * 1000, fr: simTofFR * 1000,
+                        rl: simTofRL * 1000, rr: simTofRR * 1000,
+                        pt: simTofPT * 1000,
+                        usL: simUsL * 1000, usR: simUsR * 1000,
+                        panRad: 0.0
+                    });
                 } else if (timeSinceTelem <= 1200) {
                     // Live Telemetry Heading Tracking with Smooth Shortest-Angle Interpolation
                     let diff = (targetSimYaw - simYaw) % (Math.PI * 2);
@@ -2032,18 +2218,18 @@
                 statusBadgeEl.innerText = `ONLINE (${data.link_type})`;
             }
 
-            // Update range sensors in header with Virtual ToF Fallback
-            const usMm = Number(data.ultra_mm || 0);
-            const tofLMm = Number(data.tof_l_mm || (data.tof ? data.tof[0] : 0));
-            const tofRMm = Number(data.tof_r_mm || (data.tof ? data.tof[1] : 0));
-            const vTofLMm = Number(data.virtual_tof_l_mm || 0);
-            const vTofRMm = Number(data.virtual_tof_r_mm || 0);
-            const dispL = tofLMm > 0 ? tofLMm : vTofLMm;
-            const dispR = tofRMm > 0 ? tofRMm : vTofRMm;
+            // Update range sensors in header with 5x ToF + 2x Ultrasonic
+            const tofFL = Number(data.tof_fl_mm !== undefined ? data.tof_fl_mm : (data.tof ? data.tof[0] : (data.tof_l_mm || 0)));
+            const tofFR = Number(data.tof_fr_mm !== undefined ? data.tof_fr_mm : (data.tof ? data.tof[1] : (data.tof_l_mm || 0)));
+            const tofRL = Number(data.tof_rl_mm !== undefined ? data.tof_rl_mm : (data.tof ? data.tof[2] : (data.tof_r_mm || 0)));
+            const tofRR = Number(data.tof_rr_mm !== undefined ? data.tof_rr_mm : (data.tof ? data.tof[3] : (data.tof_r_mm || 0)));
+            const tofPT = Number(data.tof_pt_mm !== undefined ? data.tof_pt_mm : (data.tof ? data.tof[4] : 0));
+
+            const usL = Number(data.us_l_mm !== undefined ? data.us_l_mm : (data.us ? data.us[0] : (data.ultra_mm || 0)));
+            const usR = Number(data.us_r_mm !== undefined ? data.us_r_mm : (data.us ? data.us[1] : 0));
 
             if (valRangeEl) {
-                const tag = (tofLMm === 0 && vTofLMm > 0) ? ' [VIRT]' : '';
-                valRangeEl.innerText = `Front:${Math.round(dispL / 10)} Rear:${Math.round(dispR / 10)}cm${tag}`;
+                valRangeEl.innerText = `FL:${Math.round(tofFL / 10)} FR:${Math.round(tofFR / 10)} RL:${Math.round(tofRL / 10)} RR:${Math.round(tofRR / 10)} | L:${Math.round(usL / 10)} R:${Math.round(usR / 10)}cm`;
             }
 
             // Update Autonomous Navigation Engine State Badge (Dashboard + FPV HUD)
@@ -2080,7 +2266,7 @@
             }
 
             if (fpvSensors) {
-                fpvSensors.innerText = `Front:${Math.round(dispL / 10)}cm | Rear:${Math.round(dispR / 10)}cm`;
+                fpvSensors.innerText = `FL:${Math.round(tofFL / 10)} FR:${Math.round(tofFR / 10)} RL:${Math.round(tofRL / 10)} RR:${Math.round(tofRR / 10)} | US L:${Math.round(usL / 10)} R:${Math.round(usR / 10)}cm`;
             }
             if (fpvHd) {
                 const yDeg = data.yaw_deg !== undefined ? Number(data.yaw_deg).toFixed(1) : (data.hd !== undefined ? Number(data.hd).toFixed(1) : "--");
@@ -2151,8 +2337,13 @@
                 roverMesh.rotation.x = currentPitchRad;
                 roverMesh.rotation.z = currentRollRad;
 
-                // Continuously accumulate real-world ToF hits into the persistent 3D map
-                update3DMapFromSensors(simPosX, simPosZ, targetSimYaw, dispL, dispR, usMm);
+                // Continuously accumulate real-world 5x ToF + 2x Ultrasonic hits into persistent 3D map
+                const panRad = ((pan - 1500) / 500.0) * (Math.PI / 4);
+                update3DMapFromSensors(simPosX, simPosZ, targetSimYaw, tofFL, tofRL, usL, {
+                    fl: tofFL, fr: tofFR, rl: tofRL, rr: tofRR, pt: tofPT,
+                    usL: usL, usR: usR,
+                    panRad: panRad
+                });
 
                 // Project Live Rover IMU Coordinates onto HUD
                 if (hudYawEl) {
@@ -2170,30 +2361,39 @@
                 }
             }
 
-            // 3. Dynamic Obstacle Sensor Visualization Cones
-            if (usCone && usDisc) {
-                const distM = Math.max(0.06, Math.min(3.0, (usMm > 0 ? usMm : 2500) / 1000.0));
-                usCone.scale.set(distM, distM, distM);
-                usDisc.position.z = -0.16 - distM * 0.6;
-                const isWarn = (usMm > 0 && usMm < 350);
-                const isCrit = (usMm > 0 && usMm < 180);
+            // 3. Dynamic Obstacle Sensor Visualizations (2x Ultrasonic Cones + 5x ToF Beams)
+            const updateUsCone = (cone, disc, distMm) => {
+                if (!cone) return;
+                const distM = Math.max(0.06, Math.min(2.5, (distMm > 0 ? distMm : 2000) / 1000.0));
+                cone.scale.set(distM, distM, distM);
+                if (disc) disc.position.z = -distM * 0.5;
+                const isWarn = (distMm > 0 && distMm < 350);
+                const isCrit = (distMm > 0 && distMm < 180);
                 const col = isCrit ? 0xef4444 : (isWarn ? 0xf59e0b : 0x38bdf8);
-                usCone.material.color.setHex(col);
-                usDisc.material.color.setHex(col);
-            }
+                cone.material.color.setHex(col);
+                if (disc) disc.material.color.setHex(col);
+            };
+            updateUsCone(usLeftCone, usLeftDisc, usL);
+            updateUsCone(usRightCone, usRightDisc, usR);
 
-            if (tofLRay) {
-                const distL = Math.max(0.05, Math.min(1.5, (dispL > 0 ? dispL : 1200) / 1000.0));
-                tofLRay.scale.set(1, 1, distL / 0.5);
-                const isWarn = (dispL > 0 && dispL < 250);
-                tofLRay.material.color.setHex(isWarn ? 0xef4444 : 0x10b981);
-            }
+            const updateTofBeam = (mesh, distMm) => {
+                if (!mesh) return;
+                const distM = Math.max(0.05, Math.min(1.5, (distMm > 0 ? distMm : 1200) / 1000.0));
+                mesh.scale.set(1, 1, distM / 0.5);
+                const isWarn = (distMm > 0 && distMm < 250);
+                mesh.material.color.setHex(isWarn ? 0xef4444 : 0x10b981);
+            };
+            updateTofBeam(tofFLRay, tofFL);
+            updateTofBeam(tofFRRay, tofFR);
+            updateTofBeam(tofRLRay, tofRL);
+            updateTofBeam(tofRRRay, tofRR);
+            updateTofBeam(tofPTRay, tofPT);
 
-            if (tofRRay) {
-                const distR = Math.max(0.05, Math.min(1.5, (dispR > 0 ? dispR : 1200) / 1000.0));
-                tofRRay.scale.set(1, 1, distR / 0.5);
-                const isWarn = (dispR > 0 && dispR < 250);
-                tofRRay.material.color.setHex(isWarn ? 0xef4444 : 0x10b981);
+            if (tofPTRay) {
+                const panAngleRad = ((pan - 1500) / 500.0) * (Math.PI / 4);
+                const tiltAngleRad = -((tilt - 1500) / 500.0) * (Math.PI / 6);
+                tofPTRay.rotation.y = panAngleRad;
+                tofPTRay.rotation.x = tiltAngleRad;
             }
 
             // 4. Dynamic Voice DOA & HLK-LD2402 Radar Visualizations
@@ -2249,6 +2449,18 @@
                 updatePiCamTelemetry(data.pi_cam);
             }
         };
+
+        
+        let currentCamRes = '1280x720';
+        function changeCamResolution(newRes) {
+            currentCamRes = newRes;
+            console.log('[CAM] Changing resolution to:', newRes);
+            const img = document.getElementById('picam-stream-img');
+            if (img) {
+                img.src = 'http://192.168.0.103:8081/stream?res=' + newRes + '&t=' + Date.now();
+            }
+            fetch('/api/pi_cam/resolution?res=' + encodeURIComponent(newRes)).catch(e => console.warn('Res notify error:', e));
+        }
 
         function togglePiCamCard() {
             const body = document.getElementById('picam-body');

@@ -24,49 +24,91 @@ from ros2_rover.voice_follower_node import VoiceFollowerStateMachine, FollowerSt
 
 
 def test_sensor_geometry():
-    # New fixed ToF layout: Front (0°, +11cm), Rear (180°, -10cm)
-    tof_front_x = 0.110
-    tof_front_y = 0.0
-    tof_front_yaw_rad = 0.0
+    # 5x VL53L0X Time-of-Flight Sensors:
+    # 4 Corner ToFs at lateral distance 69.6mm, longitudinal distance 80.0mm
+    tof_fl_x, tof_fl_y, tof_fl_yaw = 0.0800, 0.0696, 0.0
+    tof_fr_x, tof_fr_y, tof_fr_yaw = 0.0800, -0.0696, 0.0
+    tof_rl_x, tof_rl_y, tof_rl_yaw = -0.0800, 0.0696, 2.356194   # +135 deg (45 deg from rear axis)
+    tof_rr_x, tof_rr_y, tof_rr_yaw = -0.0800, -0.0696, -2.356194 # -135 deg (45 deg from rear axis)
+    tof_pt_x, tof_pt_y, tof_pt_yaw = 0.0800, 0.0, 0.0
 
-    tof_rear_x = -0.100
-    tof_rear_y = 0.0
-    tof_rear_yaw_rad = 3.14159
+    # 2 Lateral Ultrasonic Sensors at lateral distance 51.5mm on lateral centerline (x=0)
+    us_l_x, us_l_y, us_l_yaw = 0.0, 0.0515, 1.570796   # +90 deg
+    us_r_x, us_r_y, us_r_yaw = 0.0, -0.0515, -1.570796 # -90 deg
 
-    assert round(tof_front_x, 3) == 0.110, "Front ToF must be 11cm from centre"
-    assert round(tof_front_y, 3) == 0.0, "Front ToF must be on centerline"
-    assert round(tof_front_yaw_rad, 3) == 0.0, "Front ToF yaw must be 0 deg"
+    assert round(tof_fl_x, 4) == 0.0800, "FL ToF must be +80mm longitudinal"
+    assert round(tof_fl_y, 4) == 0.0696, "FL ToF must be +69.6mm lateral"
+    assert round(tof_fl_yaw, 2) == 0.0, "FL ToF yaw must be 0 rad"
 
-    assert round(tof_rear_x, 3) == -0.100, "Rear ToF must be -10cm from centre"
-    assert round(tof_rear_y, 3) == 0.0, "Rear ToF must be on centerline"
-    assert round(tof_rear_yaw_rad, 5) == 3.14159, "Rear ToF yaw must be 3.14159 rad"
+    assert round(tof_fr_x, 4) == 0.0800, "FR ToF must be +80mm longitudinal"
+    assert round(tof_fr_y, 4) == -0.0696, "FR ToF must be -69.6mm lateral"
+
+    assert round(tof_rl_x, 4) == -0.0800, "RL ToF must be -80mm longitudinal"
+    assert round(tof_rl_y, 4) == 0.0696, "RL ToF must be +69.6mm lateral"
+    assert abs(tof_rl_yaw - 2.356194) < 0.001, "RL ToF must be +135 deg"
+
+    assert round(tof_rr_x, 4) == -0.0800, "RR ToF must be -80mm longitudinal"
+    assert round(tof_rr_y, 4) == -0.0696, "RR ToF must be -69.6mm lateral"
+    assert abs(tof_rr_yaw - (-2.356194)) < 0.001, "RR ToF must be -135 deg"
+
+    assert round(us_l_x, 4) == 0.0, "Left US must be on lateral axis (x=0)"
+    assert round(us_l_y, 4) == 0.0515, "Left US must be +51.5mm lateral"
+    assert abs(us_l_yaw - 1.570796) < 0.001, "Left US must face +90 deg"
+
+    assert round(us_r_x, 4) == 0.0, "Right US must be on lateral axis (x=0)"
+    assert round(us_r_y, 4) == -0.0515, "Right US must be -51.5mm lateral"
+    assert abs(us_r_yaw - (-1.570796)) < 0.001, "Right US must face -90 deg"
+
+    # Chassis physical dimensions
+    wheelbase_m = 0.170
+    track_width_m = 0.138
+    wheel_diam_m = 0.067
+    wheel_width_m = 0.0353
+    chassis_len_m = 0.200
+    chassis_wid_m = 0.155
+    clearance_m = 0.011
+    sensor_hgt_ground_m = 0.094
+
+    assert wheelbase_m == 0.170
+    assert track_width_m == 0.138
+    assert wheel_diam_m == 0.067
+    assert wheel_width_m == 0.0353
+    assert chassis_len_m == 0.200
+    assert chassis_wid_m == 0.155
+    assert clearance_m == 0.011
+    assert sensor_hgt_ground_m == 0.094
 
 
 def test_tof_projection():
-    # Front ToF (0°, +11cm)
-    front_origin_x = 0.110
-    front_origin_y = 0.0
+    # Front-Left ToF (+0.080m, +0.0696m, yaw=0.0)
+    fl_x, fl_y, fl_yaw = 0.0800, 0.0696, 0.0
     reading_m = 0.500  # 50cm
 
-    hit_f_x = front_origin_x + reading_m * math.cos(0.0)
-    hit_f_y = front_origin_y + reading_m * math.sin(0.0)
-    r_f = math.hypot(hit_f_x, hit_f_y)
-    th_f = math.atan2(hit_f_y, hit_f_x)
+    hit_fl_x = fl_x + reading_m * math.cos(fl_yaw)
+    hit_fl_y = fl_y + reading_m * math.sin(fl_yaw)
+    r_fl = math.hypot(hit_fl_x, hit_fl_y)
+    th_fl = math.atan2(hit_fl_y, hit_fl_x)
 
-    assert abs(r_f - 0.610) < 0.001, f"Expected projected range ~0.610m, got {r_f}"
-    assert abs(th_f - 0.0) < 0.001, "Angle from center must match 0 deg ray"
+    assert abs(hit_fl_x - 0.5800) < 0.001
+    assert abs(hit_fl_y - 0.0696) < 0.001
+    assert abs(r_fl - math.hypot(0.5800, 0.0696)) < 0.001
 
-    # Rear ToF (180°, -10cm)
-    rear_origin_x = -0.100
-    rear_origin_y = 0.0
+    # Rear-Left ToF (-0.080m, +0.0696m, yaw=+135 deg = +2.356194 rad)
+    rl_x, rl_y, rl_yaw = -0.0800, 0.0696, 2.356194
+    hit_rl_x = rl_x + reading_m * math.cos(rl_yaw)
+    hit_rl_y = rl_y + reading_m * math.sin(rl_yaw)
+    r_rl = math.hypot(hit_rl_x, hit_rl_y)
 
-    hit_r_x = rear_origin_x + reading_m * math.cos(math.pi)
-    hit_r_y = rear_origin_y + reading_m * math.sin(math.pi)
-    r_r = math.hypot(hit_r_x, hit_r_y)
-    th_r = math.atan2(hit_r_y, hit_r_x)
+    assert hit_rl_x < rl_x, "Rear-Left hit must project backward along -X"
+    assert hit_rl_y > rl_y, "Rear-Left hit must project leftward along +Y"
 
-    assert abs(r_r - 0.600) < 0.001, f"Expected projected range ~0.600m, got {r_r}"
-    assert abs(abs(th_r) - math.pi) < 0.001, "Angle from center must match 180 deg ray"
+    # Left Ultrasonic (0.0m, +0.0515m, yaw=+90 deg = +1.570796 rad)
+    us_x, us_y, us_yaw = 0.0, 0.0515, 1.570796
+    hit_us_x = us_x + reading_m * math.cos(us_yaw)
+    hit_us_y = us_y + reading_m * math.sin(us_yaw)
+    assert abs(hit_us_x - 0.0) < 0.001, "Left US projection must be lateral along Y"
+    assert abs(hit_us_y - 0.5515) < 0.001, "Left US projection range must be origin_y + dist"
+
 
 
 def test_ultrasonic_filter():
@@ -472,6 +514,66 @@ def test_2mic_stereo_doa_and_radar_disambiguation():
     assert conf_out > 0.60, f"Expected high confidence, got {conf_out}"
 
 
+def test_audio_voice_client():
+    from ros2_rover.audio_voice_client import AudioVoiceClientNode, Twist
+    node = AudioVoiceClientNode()
+    assert node.wake_word == 'rover', "Wake word must be 'rover'"
+    assert node.server_url == 'ws://192.168.0.111/ws/xiaozhi', "Must connect to ws://192.168.0.111/ws/xiaozhi"
+
+    # 1. Stationary DoA should publish
+    node.on_doa_estimate(32.5, 0.88)
+    assert abs(node.pub_azimuth.last_msg.data - 32.5) < 0.01
+    assert abs(node.pub_confidence.last_msg.data - 0.88) < 0.01
+
+    # 2. Ego-noise gating: moving rover suppresses DoA and wake triggers
+    cmd = Twist()
+    cmd.linear.x = 0.15
+    node._on_cmd_vel(cmd)
+    assert node.ego_moving is True
+
+    node.pub_azimuth.last_msg = None
+    node.pub_wake.last_msg = None
+    node.on_doa_estimate(45.0, 0.95)
+    assert node.pub_azimuth.last_msg is None, "Moving rover must suppress DoA"
+    node.on_wake_word_detected()
+    assert node.pub_wake.last_msg is None, "Moving rover must suppress wake triggers"
+
+    # Stop rover
+    cmd.linear.x = 0.0
+    node._on_cmd_vel(cmd)
+    assert node.ego_moving is False
+    node.on_wake_word_detected()
+    assert node.pub_wake.last_msg.data is True
+    assert node.pub_voice_state.last_msg.data == "WAKE_TRIGGERED"
+
+    # Transcript
+    node.on_transcript_received("rover stop")
+    assert node.pub_transcript.last_msg.data == "rover stop"
+
+
+def test_dashboard_index_html():
+    rover_dir = Path(__file__).resolve().parent.parent
+    candidate_paths = [
+        rover_dir / "index.html",
+        rover_dir.parent / "index.html",
+        rover_dir / "mecanum_robot" / "web" / "static" / "index.html",
+        Path("/home/ayush/mecanum_robot/mecanum_host_ws/src/mecanum_robot/web/static/index.html")
+    ]
+    index_path = None
+    for p in candidate_paths:
+        if p.exists():
+            index_path = p
+            break
+    assert index_path is not None and index_path.exists(), "index.html must exist"
+    content = index_path.read_text(encoding="utf-8")
+    assert "Pan: GP4" in content, "Pan slider must reference GP4"
+    assert "Tilt: GP5" in content, "Tilt slider must reference GP5"
+    assert "Crash Protection (5x ToF + 2x Ultrasonic)" in content
+    assert "tofFLRay" in content and "tofFRRay" in content and "tofRLRay" in content and "tofRRRay" in content
+    assert "usLeftCone" in content and "usRightCone" in content
+    assert "tofPTRay" in content
+
+
 class TestRos2Layer(unittest.TestCase):
     def test_sensor_geometry(self): test_sensor_geometry()
     def test_tof_projection(self): test_tof_projection()
@@ -483,6 +585,8 @@ class TestRos2Layer(unittest.TestCase):
     def test_ld2402_radar_protocol(self): test_ld2402_radar_protocol()
     def test_voice_follower_fsm_and_ego_noise_gating(self): test_voice_follower_fsm_and_ego_noise_gating()
     def test_pico_3mic_pio_demux(self): test_pico_3mic_pio_demux()
+    def test_audio_voice_client(self): test_audio_voice_client()
+    def test_dashboard_index_html(self): test_dashboard_index_html()
 
 
 if __name__ == '__main__':
@@ -496,6 +600,8 @@ if __name__ == '__main__':
     test_ld2402_radar_protocol()
     test_voice_follower_fsm_and_ego_noise_gating()
     test_pico_3mic_pio_demux()
-    print("ALL 10 TESTS PASSED SUCCESSFULLY!")
+    test_audio_voice_client()
+    test_dashboard_index_html()
+    print("ALL 12 TESTS PASSED SUCCESSFULLY!")
 
 

@@ -120,15 +120,21 @@ typedef struct __attribute__((packed)) {
   uint16_t seq;     // Rolling sequence number
 } RoverPkt;
 
-// Primary Telemetry Packet (46 bytes)
+// Primary Telemetry Packet (54 bytes)
 typedef struct __attribute__((packed)) {
   uint8_t magic;         // 0xA7
   uint8_t type;          // PKT_TELEM (8)
   int16_t q[4];          // Quaternion * 16384 (q0, q1, q2, q3)
   int16_t gyro[3];       // Gyro deg/s * 16 (gx, gy, gz)
   int16_t acc[3];        // Accel mg (ax, ay, az, 1000 = 1g)
-  uint16_t ultraMm;      // Legacy ultrasonic (0 = not installed)
-  uint16_t tofMm[2];     // [0] = front (0 deg @ 11cm), [1] = rear (180 deg @ 10cm)
+  union {
+    uint16_t usMm[2];    // [0] = Left ultrasonic, [1] = Right ultrasonic
+    struct {
+      uint16_t ultraMm;  // Left / primary ultrasonic (backwards compatibility)
+      uint16_t ultraMmRight; // Right ultrasonic
+    };
+  };
+  uint16_t tofMm[5];     // [0]=FL (0x31), [1]=FR (0x32), [2]=RL (0x33), [3]=RR (0x34), [4]=Pan-Tilt (0x35)
   int16_t wheelMmS[4];   // FL, FR, RL, RR estimated or measured speed
   int16_t posCm[2];      // Dead reckoning X, Y in cm
   uint16_t batMv;        // Battery mV or state indicator
@@ -136,6 +142,9 @@ typedef struct __attribute__((packed)) {
   uint8_t magCoverage;   // 0..100%
   uint16_t seq;          // Rolling sequence number
 } TelemPkt;
+
+typedef TelemPkt RoverTelemPacket;
+
 
 // Optional Encoder Packet (17 bytes)
 typedef struct __attribute__((packed)) {

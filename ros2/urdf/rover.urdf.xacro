@@ -2,20 +2,19 @@
 <robot name="mecanum_rover" xmlns:xacro="http://ros.org/wiki/xacro">
 
   <!-- Dimensions (in meters) -->
-  <xacro:property name="wheel_radius" value="0.040" />
-  <xacro:property name="wheel_width"  value="0.038" />
-  <xacro:property name="wheelbase"    value="0.180" />
-  <xacro:property name="track_width"  value="0.160" />
-  <xacro:property name="chassis_len"  value="0.220" />
-  <xacro:property name="chassis_wid"  value="0.140" />
-  <xacro:property name="chassis_hgt"  value="0.055" />
+  <xacro:property name="wheel_radius" value="0.0335" /> <!-- Diameter 67mm -->
+  <xacro:property name="wheel_width"  value="0.0353" /> <!-- Width 35.3mm -->
+  <xacro:property name="wheelbase"    value="0.170" />  <!-- Axle distance 170mm -->
+  <xacro:property name="track_width"  value="0.138" />  <!-- Track width 138mm -->
+  <xacro:property name="chassis_len"  value="0.200" />  <!-- Length 200mm -->
+  <xacro:property name="chassis_wid"  value="0.155" />  <!-- Breadth 155mm -->
+  <xacro:property name="chassis_hgt"  value="0.060" />  <!-- Height 60mm -->
+  <xacro:property name="clearance"    value="0.011" />  <!-- Clearance 11mm -->
+  <xacro:property name="sensor_hgt"   value="0.0605" /> <!-- 94mm from ground (0.094 - wheel_radius 0.0335) -->
 
   <!-- Exact Sensor Geometry Specifications -->
-  <!-- Camera: 11 cm from centre at front (0 deg) -->
-  <xacro:property name="cam_dist"        value="0.110" />
-  <!-- Fixed Dual ToF Sensors: Front 0° (+11cm) & Rear 180° (-10cm) -->
-  <xacro:property name="tof_front_dist"  value="0.110" />
-  <xacro:property name="tof_rear_dist"   value="-0.100" />
+  <xacro:property name="cam_dist"        value="0.080" />
+
 
   <!-- Materials -->
   <material name="chassis_dark">
@@ -111,36 +110,124 @@
     <origin xyz="0 0 0" rpy="-1.5707963 0 -1.5707963"/>
   </joint>
 
-  <!-- Front ToF Sensor Link (11cm from centre at front 0 deg) -->
-  <link name="tof_front_link">
+  <!-- 5x VL53L0X Time-of-Flight Sensors -->
+  <!-- 1. Front-Left ToF: Corner at (+80mm fwd, +69.6mm left, 94mm ground height) -->
+  <link name="tof_fl_link">
     <visual>
       <origin xyz="0 0 0" rpy="0 0 0"/>
-      <geometry>
-        <box size="0.012 0.020 0.008"/>
-      </geometry>
+      <geometry><box size="0.012 0.020 0.008"/></geometry>
       <material name="accent_cyan"/>
     </visual>
   </link>
+  <joint name="tof_fl_joint" type="fixed">
+    <parent link="base_link"/>
+    <child link="tof_fl_link"/>
+    <origin xyz="0.0800 0.0696 ${sensor_hgt}" rpy="0 0 0"/>
+  </joint>
+
+  <!-- 2. Front-Right ToF: Corner at (+80mm fwd, -69.6mm right, 94mm ground height) -->
+  <link name="tof_fr_link">
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry><box size="0.012 0.020 0.008"/></geometry>
+      <material name="accent_cyan"/>
+    </visual>
+  </link>
+  <joint name="tof_fr_joint" type="fixed">
+    <parent link="base_link"/>
+    <child link="tof_fr_link"/>
+    <origin xyz="0.0800 -0.0696 ${sensor_hgt}" rpy="0 0 0"/>
+  </joint>
+
+  <!-- 3. Rear-Left ToF: Corner at (-80mm back, +69.6mm left, rotated +135 deg / +2.356 rad) -->
+  <link name="tof_rl_link">
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry><box size="0.012 0.020 0.008"/></geometry>
+      <material name="accent_cyan"/>
+    </visual>
+  </link>
+  <joint name="tof_rl_joint" type="fixed">
+    <parent link="base_link"/>
+    <child link="tof_rl_link"/>
+    <origin xyz="-0.0800 0.0696 ${sensor_hgt}" rpy="0 0 2.356194"/>
+  </joint>
+
+  <!-- 4. Rear-Right ToF: Corner at (-80mm back, -69.6mm right, rotated -135 deg / -2.356 rad) -->
+  <link name="tof_rr_link">
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry><box size="0.012 0.020 0.008"/></geometry>
+      <material name="accent_cyan"/>
+    </visual>
+  </link>
+  <joint name="tof_rr_joint" type="fixed">
+    <parent link="base_link"/>
+    <child link="tof_rr_link"/>
+    <origin xyz="-0.0800 -0.0696 ${sensor_hgt}" rpy="0 0 -2.356194"/>
+  </joint>
+
+  <!-- 5. Pan-Tilt ToF: Along optical axis of Arducam IMX519 -->
+  <link name="tof_pantilt_link">
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry><box size="0.012 0.020 0.008"/></geometry>
+      <material name="accent_cyan"/>
+    </visual>
+  </link>
+  <joint name="tof_pantilt_joint" type="fixed">
+    <parent link="base_link"/>
+    <child link="tof_pantilt_link"/>
+    <origin xyz="0.0800 0.0 0.0950" rpy="0 0 0"/>
+  </joint>
+
+  <!-- Backwards Compatibility ToF Links -->
+  <link name="tof_front_link"/>
   <joint name="tof_front_joint" type="fixed">
     <parent link="base_link"/>
     <child link="tof_front_link"/>
-    <origin xyz="0.110 0.0 0.040" rpy="0 0 0"/>
+    <origin xyz="0.0800 0.0 ${sensor_hgt}" rpy="0 0 0"/>
   </joint>
 
-  <!-- Rear ToF Sensor Link (-10cm from centre at rear 180 deg) -->
-  <link name="tof_rear_link">
-    <visual>
-      <origin xyz="0 0 0" rpy="0 0 0"/>
-      <geometry>
-        <box size="0.012 0.020 0.008"/>
-      </geometry>
-      <material name="accent_cyan"/>
-    </visual>
-  </link>
+  <link name="tof_rear_link"/>
   <joint name="tof_rear_joint" type="fixed">
     <parent link="base_link"/>
     <child link="tof_rear_link"/>
-    <origin xyz="-0.100 0.0 0.040" rpy="0 0 3.14159"/>
+    <origin xyz="-0.0800 0.0 ${sensor_hgt}" rpy="0 0 3.14159"/>
+  </joint>
+
+  <!-- 2x Lateral Ultrasonic Sensors (Left & Right at lateral centerline x=0, d=51.5mm, 94mm ground height) -->
+  <link name="ultrasonic_left_link">
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry><box size="0.020 0.045 0.020"/></geometry>
+      <material name="sensor_amber"/>
+    </visual>
+  </link>
+  <joint name="ultrasonic_left_joint" type="fixed">
+    <parent link="base_link"/>
+    <child link="ultrasonic_left_link"/>
+    <origin xyz="0.0 0.0515 ${sensor_hgt}" rpy="0 0 1.570796"/>
+  </joint>
+
+  <link name="ultrasonic_right_link">
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <geometry><box size="0.020 0.045 0.020"/></geometry>
+      <material name="sensor_amber"/>
+    </visual>
+  </link>
+  <joint name="ultrasonic_right_joint" type="fixed">
+    <parent link="base_link"/>
+    <child link="ultrasonic_right_link"/>
+    <origin xyz="0.0 -0.0515 ${sensor_hgt}" rpy="0 0 -1.570796"/>
+  </joint>
+
+  <link name="ultrasonic_link"/>
+  <joint name="ultrasonic_joint" type="fixed">
+    <parent link="base_link"/>
+    <child link="ultrasonic_link"/>
+    <origin xyz="0.0 0.0515 ${sensor_hgt}" rpy="0 0 1.570796"/>
   </joint>
 
   <!-- Virtual 2D LaserScan frame for Nav2 obstacle projection -->
@@ -151,13 +238,11 @@
     <origin xyz="0.0 0.0 ${chassis_hgt * 0.40}" rpy="0 0 0"/>
   </joint>
 
-  <!-- 3-Microphone Array Link (Center mast top, z=0.16m) -->
+  <!-- 2-Microphone Stereo I2S Array Link (Center mast top, z=0.16m, 55mm spacing) -->
   <link name="mic_array_link">
     <visual>
       <origin xyz="0 0 0" rpy="0 0 0"/>
-      <geometry>
-        <cylinder radius="0.035" length="0.005"/>
-      </geometry>
+      <geometry><box size="0.015 0.055 0.005"/></geometry>
       <material name="accent_cyan"/>
     </visual>
   </link>
@@ -167,20 +252,18 @@
     <origin xyz="0.0 0.0 0.16" rpy="0 0 0"/>
   </joint>
 
-  <!-- HLK-LD2402 24GHz Radar Link (Front bumper center, x=+0.11m, z=0.06m) -->
+  <!-- HLK-LD2402 24GHz Radar Link (Front bumper center, x=+0.08m, z=0.06m) -->
   <link name="ld2402_radar_link">
     <visual>
       <origin xyz="0 0 0" rpy="0 0 0"/>
-      <geometry>
-        <box size="0.010 0.020 0.020"/>
-      </geometry>
+      <geometry><box size="0.010 0.020 0.020"/></geometry>
       <material name="sensor_amber"/>
     </visual>
   </link>
   <joint name="ld2402_radar_joint" type="fixed">
     <parent link="base_link"/>
     <child link="ld2402_radar_link"/>
-    <origin xyz="0.11 0.0 0.06" rpy="0 0 0"/>
+    <origin xyz="0.080 0.0 0.060" rpy="0 0 0"/>
   </joint>
 
 

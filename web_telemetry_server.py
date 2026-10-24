@@ -345,12 +345,26 @@ def update_sensory_memory(rx_m: float, ry_m: float, hd_deg: float, us_mm: int, t
     # 3. Project physical + visual camera hits into world coordinates
     hd_rad = math.radians(hd_deg)
     # Sensor offsets (sx, sy in meters) and beam angles (rel_ang_deg)
-    # Front ToF: 11 cm from centre at front (0 deg)
-    # Rear ToF: 10 cm from centre at rear (180 deg)
-    readings = [
-        (tof_l_mm, 0.0, 0.110, 0.0),            # Front Center ToF (0 deg, 11cm)
-        (tof_r_mm, 180.0, -0.100, 0.0)          # Rear Center ToF (180 deg, 10cm)
-    ]
+    # Coordinate system: sx = forward (m), sy = lateral left (m)
+    readings = []
+    t_fl = latest_telemetry.get('tof_fl_mm', tof_l_mm)
+    t_fr = latest_telemetry.get('tof_fr_mm', tof_l_mm)
+    t_rl = latest_telemetry.get('tof_rl_mm', tof_r_mm)
+    t_rr = latest_telemetry.get('tof_rr_mm', tof_r_mm)
+    t_pt = latest_telemetry.get('tof_pt_mm', 0)
+    u_l = latest_telemetry.get('us_l_mm', us_mm)
+    u_r = latest_telemetry.get('us_r_mm', 0)
+
+    # 5x VL53L0X ToF (FL 0°, FR 0°, RL +135°, RR -135°, PT 0°)
+    if 25 <= t_fl <= 1500: readings.append((t_fl, 0.0, 0.080, 0.0696))
+    if 25 <= t_fr <= 1500: readings.append((t_fr, 0.0, 0.080, -0.0696))
+    if 25 <= t_rl <= 1500: readings.append((t_rl, 135.0, -0.080, 0.0696))
+    if 25 <= t_rr <= 1500: readings.append((t_rr, -135.0, -0.080, -0.0696))
+    if 25 <= t_pt <= 1500: readings.append((t_pt, 0.0, 0.080, 0.0))
+
+    # 2x Ultrasonic (Left +90°, Right -90°)
+    if 35 <= u_l <= 2500: readings.append((u_l, 90.0, 0.0, 0.0515))
+    if 35 <= u_r <= 2500: readings.append((u_r, -90.0, 0.0, -0.0515))
 
     pi_cam = latest_telemetry.get("pi_cam", {})
     if pi_cam.get("cam_online") and (now - pi_cam.get("last_seen", 0) < 2.5):
@@ -517,13 +531,32 @@ def process_rover_payload(payload_str: str, link_label: str = "UDP"):
                 latest_telemetry['yaw_deg'] = round(hd_deg, 1)
                 latest_telemetry['yaw'] = math.radians(hd_deg)
                 latest_telemetry['mag_heading'] = math.radians(hd_deg)
-                latest_telemetry['ultra_mm'] = int(parts[2])
-                latest_telemetry['tof_l_mm'] = int(parts[3])
-                latest_telemetry['tof_r_mm'] = int(parts[4])
-                latest_telemetry['mode'] = int(parts[5])
-                latest_telemetry['mode_name'] = MODE_NAMES.get(int(parts[5]), f"Mode {parts[5]}")
-                if len(parts) >= 7:
-                    latest_telemetry['radar_pres'] = (int(parts[6]) != 0)
+                if len(parts) >= 10:
+                    latest_telemetry['us_l_mm'] = int(parts[2])
+                    latest_telemetry['us_r_mm'] = int(parts[3])
+                    latest_telemetry['ultra_mm'] = int(parts[2])
+                    latest_telemetry['tof_fl_mm'] = int(parts[4])
+                    latest_telemetry['tof_fr_mm'] = int(parts[5])
+                    latest_telemetry['tof_rl_mm'] = int(parts[6])
+                    latest_telemetry['tof_rr_mm'] = int(parts[7])
+                    latest_telemetry['tof_pt_mm'] = int(parts[8])
+                    latest_telemetry['tof_l_mm'] = int(parts[4])
+                    latest_telemetry['tof_r_mm'] = int(parts[6])
+                    latest_telemetry['mode'] = int(parts[9])
+                    latest_telemetry['mode_name'] = MODE_NAMES.get(int(parts[9]), f"Mode {parts[9]}")
+                elif len(parts) >= 6:
+                    latest_telemetry['ultra_mm'] = int(parts[2])
+                    latest_telemetry['us_l_mm'] = int(parts[2])
+                    latest_telemetry['us_r_mm'] = 0
+                    latest_telemetry['tof_l_mm'] = int(parts[3])
+                    latest_telemetry['tof_r_mm'] = int(parts[4])
+                    latest_telemetry['tof_fl_mm'] = int(parts[3])
+                    latest_telemetry['tof_fr_mm'] = int(parts[3])
+                    latest_telemetry['tof_rl_mm'] = int(parts[4])
+                    latest_telemetry['tof_rr_mm'] = int(parts[4])
+                    latest_telemetry['tof_pt_mm'] = 0
+                    latest_telemetry['mode'] = int(parts[5])
+                    latest_telemetry['mode_name'] = MODE_NAMES.get(int(parts[5]), f"Mode {parts[5]}")
                 latest_telemetry['link_type'] = "Pi UART Bridge"
             except Exception:
                 pass
@@ -591,10 +624,32 @@ def process_rover_payload(payload_str: str, link_label: str = "UDP"):
         latest_telemetry['pwm_rl'] = wheel_ints[2]
         latest_telemetry['pwm_rr'] = wheel_ints[3]
 
-    # Distance sensors
-    latest_telemetry['ultra_mm'] = int(t.get('us', 0))
-    tof = t.get('tof', [0, 0])
-    if len(tof) >= 2:
+    # Distance sensors (5x ToF + 2x Ultrasonic)
+    us_raw = t.get('us', 0)
+    if isinstance(us_raw, list) and len(us_raw) >= 2:
+        latest_telemetry['us_l_mm'] = int(us_raw[0])
+        latest_telemetry['us_r_mm'] = int(us_raw[1])
+        latest_telemetry['ultra_mm'] = int(us_raw[0])
+    else:
+        latest_telemetry['us_l_mm'] = int(us_raw)
+        latest_telemetry['us_r_mm'] = int(t.get('us_r', 0))
+        latest_telemetry['ultra_mm'] = int(us_raw)
+
+    tof = t.get('tof', [0, 0, 0, 0, 0])
+    if isinstance(tof, list) and len(tof) >= 5:
+        latest_telemetry['tof_fl_mm'] = int(tof[0])
+        latest_telemetry['tof_fr_mm'] = int(tof[1])
+        latest_telemetry['tof_rl_mm'] = int(tof[2])
+        latest_telemetry['tof_rr_mm'] = int(tof[3])
+        latest_telemetry['tof_pt_mm'] = int(tof[4])
+        latest_telemetry['tof_l_mm'] = int(tof[0])
+        latest_telemetry['tof_r_mm'] = int(tof[2])
+    elif isinstance(tof, list) and len(tof) >= 2:
+        latest_telemetry['tof_fl_mm'] = int(tof[0])
+        latest_telemetry['tof_fr_mm'] = int(tof[0])
+        latest_telemetry['tof_rl_mm'] = int(tof[1])
+        latest_telemetry['tof_rr_mm'] = int(tof[1])
+        latest_telemetry['tof_pt_mm'] = 0
         latest_telemetry['tof_l_mm'] = int(tof[0])
         latest_telemetry['tof_r_mm'] = int(tof[1])
 
@@ -862,6 +917,24 @@ async def get_pi_cam_snapshot():
     except Exception:
         return Response(content=STANDBY_JPEG, media_type="image/jpeg", headers={"Cache-Control": "no-store", "X-Camera-Status": "standby"}, status_code=200)
     return Response(content=data, media_type="image/jpeg", headers={"Cache-Control": "no-store", "X-Camera-Status": "live"}, status_code=200)
+
+current_pi_cam_resolution = "1280x720"
+
+@app.get("/api/pi_cam/resolution")
+@app.post("/api/pi_cam/resolution")
+async def set_or_get_pi_cam_resolution(res: str = None):
+    global current_pi_cam_resolution
+    if res:
+        current_pi_cam_resolution = res
+        logger.info(f"[CAMERA] Set active resolution to {res}")
+        for ip in PI_CAM_IPS:
+            try:
+                req = urllib.request.Request(f"http://{ip}:8081/set_resolution?res={res}", headers={"Connection": "close"})
+                urllib.request.urlopen(req, timeout=0.8)
+                break
+            except Exception:
+                pass
+    return {"status": "ok", "resolution": current_pi_cam_resolution}
 
 
 

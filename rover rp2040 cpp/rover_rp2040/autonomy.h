@@ -94,7 +94,49 @@ public:
     }
   }
 
-  // Velocity-scaled dual crash protection (Front 0 deg & Rear 180 deg)
+  // Multi-sensor crash protection: 5x ToF (FL, FR, RL, RR, Pan-Tilt) + 2x Ultrasonic (Left, Right)
+  void applyCrashProtection(float &x, float &y, float &z, float cur_spd,
+                            const uint16_t *tofMm, const uint16_t *usMm,
+                            uint8_t impactDir, uint32_t impactUntil, uint32_t now_ms) {
+    if (!tofMm) return;
+
+    // Resolve Front Obstacle (closest of FL, FR, and forward-facing PT)
+    uint16_t fl = tofMm[0];
+    uint16_t fr = tofMm[1];
+    uint16_t pt = (tofMm[4] >= 30 && tofMm[4] <= 2000) ? tofMm[4] : 0;
+    uint16_t dF = 0;
+    if (fl > 0 && fr > 0) dF = (fl < fr) ? fl : fr;
+    else dF = (fl > 0) ? fl : fr;
+    if (pt > 0 && (dF == 0 || pt < dF)) dF = pt;
+
+    // Resolve Rear Obstacle (closest of RL and RR, mounted at 45 deg from rear axis)
+    uint16_t rl = tofMm[2];
+    uint16_t rr = tofMm[3];
+    uint16_t dR = 0;
+    if (rl > 0 && rr > 0) dR = (rl < rr) ? rl : rr;
+    else dR = (rl > 0) ? rl : rr;
+
+    // Apply longitudinal crash protection
+    applyCrashProtection(x, y, z, cur_spd, dF, dR, impactDir, impactUntil, now_ms);
+
+    // Lateral strafe crash protection using 2x Ultrasonic sensors
+    if (usMm) {
+      uint16_t uL = usMm[0]; // Left Ultrasonic (90 deg left)
+      uint16_t uR = usMm[1]; // Right Ultrasonic (90 deg right)
+      // Strafe left protection (< 140 mm hard stop, cushion up to 350 mm)
+      if (x < 0.0f && uL >= 30) {
+        if (uL <= 140) x = 0.0f;
+        else if (uL < 350) x *= constrain((float)(uL - 140) / (350.0f - 140.0f), 0.0f, 1.0f);
+      }
+      // Strafe right protection (< 140 mm hard stop, cushion up to 350 mm)
+      if (x > 0.0f && uR >= 30) {
+        if (uR <= 140) x = 0.0f;
+        else if (uR < 350) x *= constrain((float)(uR - 140) / (350.0f - 140.0f), 0.0f, 1.0f);
+      }
+    }
+  }
+
+  // Velocity-scaled dual crash protection (Front & Rear)
   void applyCrashProtection(float &x, float &y, float &z, float cur_spd,
                             uint16_t dF, uint16_t dR, uint8_t impactDir,
                             uint32_t impactUntil, uint32_t now_ms) {
@@ -135,6 +177,7 @@ public:
       }
     }
   }
+
 
   // 12-State Navigation FSM Step
   void runAutonomous(float &out_x, float &out_y, float &out_z, float &out_spd,

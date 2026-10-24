@@ -1,6 +1,7 @@
 #include <Arduino.h>
 #include <Wire.h>
 #include <pico/mutex.h>
+#include <Servo.h>
 #include "pins.h"
 #include "rover_link.h"
 #include "motor_ctrl.h"
@@ -47,7 +48,8 @@ SharedCommand shared_cmd;
 
 // Shared telemetry from Core 0 to Core 1 UART transmitter
 TelemPkt shared_telem = {};
-uint16_t shared_tof[2] = { 0, 0 };
+uint16_t shared_tof[5] = { 0, 0, 0, 0, 0 };
+uint16_t shared_us[2]  = { 0, 0 };
 float shared_heading = 0.0f;
 float shared_dynJerk = 0.0f;
 
@@ -62,11 +64,13 @@ RoverMotors   motors;
 RoverAHRS     ahrs;
 DualToFDriver tof;
 RoverAutonomy autonomy;
+Servo         servo_pan;
+Servo         servo_tilt;
 
 // Stream parsers for each serial channel
 RoverFrameParser parser_uart0; // ESP32-C3
-RoverFrameParser parser_uart1; // Raspberry Pi 3B+
-RoverFrameParser parser_cdc;   // USB CDC
+RoverFrameParser parser_cdc;   // USB CDC (Pi 3B+)
+
 
 // ==============================================================================
 // ASCII Command Handler (Fallback & Bench Testing)
@@ -120,6 +124,12 @@ void handle_ascii_line(const char *line, size_t len) {
       shared_cmd.cfg_min_duty = (md < 0) ? 0 : (uint32_t)md;
       shared_cmd.cfg_accel = ac;
       shared_cmd.cfg_spin_ms = (sp < 0) ? 200 : (uint32_t)sp;
+    }
+  } else if (c == 'G' && len >= 3) {
+    int p = 1500, t = 1500;
+    if (sscanf(line, "G,%d,%d", &p, &t) >= 2) {
+      servo_pan.writeMicroseconds(constrain(p, 1000, 2000));
+      servo_tilt.writeMicroseconds(constrain(t, 1000, 2000));
     }
   }
   mutex_exit(&data_mutex);
@@ -224,24 +234,27 @@ void process_serial_stream(Stream &serial, RoverFrameParser &parser, char *ascii
 // ==============================================================================
 void setup() {
   // 1. Initialize Serial Links
-  Serial.begin(115200); // USB CDC
+  Serial.begin(115200); // USB CDC to Pi 3B+
   
   Serial1.setTX(PIN_UART0_TX);
   Serial1.setRX(PIN_UART0_RX);
   Serial1.begin(ROVER_UART0_BAUD);
 
-  Serial2.setTX(PIN_UART1_TX);
-  Serial2.setRX(PIN_UART1_RX);
-  Serial2.begin(ROVER_UART1_BAUD);
-
   rover_parser_init(&parser_uart0);
-  rover_parser_init(&parser_uart1);
   rover_parser_init(&parser_cdc);
 
-  // 2. Analog & Discrete Pins
+  // 2. Gimbal Servos (MG90S, 50 Hz PWM on GP4 & GP5)
+  servo_pan.attach(PIN_SERVO_PAN);
+  servo_tilt.attach(PIN_SERVO_TILT);
+  servo_pan.writeMicroseconds(1500);
+  servo_tilt.writeMicroseconds(1500);
+
+  // 3. Analog & Discrete Pins
   analogReadResolution(12);
   pinMode(PIN_BATTERY_ADC, INPUT);
   pinMode(PIN_RADAR_OUT, INPUT);
+  pinMode(PIN_LED_ONBOARD, OUTPUT);
+  digitalWrite(PIN_LED_ONBOARD, HIGH);
   pinMode(PIN_ENCODER_OPTIONAL, INPUT_PULLUP);
   // attachInterrupt(digitalPinToInterrupt(PIN_ENCODER_OPTIONAL), isr_encoder_pulse, RISING);
 
@@ -301,7 +314,8 @@ void loop() {
       }
       shared_cmd.has_cmd = false;
     }
-    uint16_t cur_tof[2] = { shared_tof[0], shared_tof[1] };
+    uint16_t cur_tof[5] = { shared_tof[0], shared_tof[1], shared_tof[2], shared_tof[3], shared_tof[4] };
+    uint16_t cur_us[2]  = { shared_us[0], shared_us[1] };
     mutex_exit(&data_mutex);
 
     // 2. Compute Forward & Strafe Velocities from Mecanum Kinematics
@@ -332,8 +346,10 @@ void loop() {
       } else if (remote_alive) {
         // Autonomous navigation FSM
         drive_spd = (cmd_speed > 5.0f) ? cmd_speed : 50.0f;
+        uint16_t front_dist = (cur_tof[0] > 0 && cur_tof[1] > 0) ? min(cur_tof[0], cur_tof[1]) : max(cur_tof[0], cur_tof[1]);
+        uint16_t rear_dist  = (cur_tof[2] > 0 && cur_tof[3] > 0) ? min(cur_tof[2], cur_tof[3]) : max(cur_tof[2], cur_tof[3]);
         autonomy.runAutonomous(drive_x, drive_y, drive_z, drive_spd,
-                               cur_tof[0], cur_tof[1], ahrs.heading,
+                               front_dist, rear_dist, ahrs.heading,
                                ahrs.odomX, ahrs.odomY, ahrs.dynJerk,
                                ahrs.impactDir, ahrs.impactUntil,
                                radar_moving, now_ms);
@@ -352,13 +368,13 @@ void loop() {
       drive_spd = cmd_speed;
     }
 
-    // Apply Front (0 deg) and Rear (180 deg) Crash Protection
+    // Apply Multi-Sensor Crash Protection (5x ToF + 2x Ultrasonic)
     if (crash_prot_on) {
       float norm_x = drive_x / 100.0f;
       float norm_y = drive_y / 100.0f;
       float norm_z = drive_z / 100.0f;
       autonomy.applyCrashProtection(norm_x, norm_y, norm_z, drive_spd,
-                                    cur_tof[0], cur_tof[1],
+                                    cur_tof, cur_us,
                                     ahrs.impactDir, ahrs.impactUntil, now_ms);
       drive_x = norm_x * 100.0f;
       drive_y = norm_y * 100.0f;
@@ -405,9 +421,11 @@ void loop() {
       shared_telem.gyro[i] = (int16_t)((ahrs.fusion.gyroRaw[i] - ahrs.fusion.gyroBias[i]) * RAD_TO_DEG * 16.0f);
       shared_telem.acc[i]  = (int16_t)(ahrs.lastAcc[i] * 1000.0f);
     }
-    shared_telem.ultraMm = 0; // Ultrasonic removed
-    shared_telem.tofMm[0] = cur_tof[0]; // Front ToF (0 deg)
-    shared_telem.tofMm[1] = cur_tof[1]; // Rear ToF (180 deg)
+    shared_telem.usMm[0] = cur_us[0]; // Left Ultrasonic
+    shared_telem.usMm[1] = cur_us[1]; // Right Ultrasonic
+    for (int i = 0; i < 5; i++) {
+      shared_telem.tofMm[i] = cur_tof[i];
+    }
 
     for (int i = 0; i < 4; i++) {
       shared_telem.wheelMmS[i] = (int16_t)(motors.current[i] * 10.0f);
@@ -446,29 +464,30 @@ void loop1() {
   static uint32_t last_ascii_tel_ms = 0;
 
   static char ascii_buf_uart0[64]; static uint8_t ascii_idx_uart0 = 0;
-  static char ascii_buf_uart1[64]; static uint8_t ascii_idx_uart1 = 0;
   static char ascii_buf_cdc[64];   static uint8_t ascii_idx_cdc = 0;
 
   uint32_t now = millis();
 
-  // 1. Process Incoming Serial Streams
+  // 1. Process Incoming Serial Streams (UART0 for C3, USB CDC for Pi 3B+)
   process_serial_stream(Serial1, parser_uart0, ascii_buf_uart0, ascii_idx_uart0);
-  process_serial_stream(Serial2, parser_uart1, ascii_buf_uart1, ascii_idx_uart1);
   process_serial_stream(Serial,  parser_cdc,   ascii_buf_cdc,   ascii_idx_cdc);
 
-  // 2. Non-blocking Dual ToF Driver (~35 Hz / every 28 ms)
+  // 2. Non-blocking Sensor Driver (~35 Hz / every 28 ms)
   if (now - last_tof_ms >= 28) {
     last_tof_ms = now;
 
     tof.update(Wire1, now, &i2c_mutex);
 
     mutex_enter_blocking(&data_mutex);
-    shared_tof[0] = tof.front_mm;
-    shared_tof[1] = tof.rear_mm;
+    for (int i = 0; i < 5; i++) {
+      shared_tof[i] = tof.channels[i].mm;
+    }
+    shared_us[0] = tof.us_mm[0];
+    shared_us[1] = tof.us_mm[1];
     mutex_exit(&data_mutex);
   }
 
-  // 3. 50 Hz Binary Telemetry Dispatch over UART0 (C3), UART1 (Pi 3B+), and USB CDC (Primary Pi Link)
+  // 3. 50 Hz Binary Telemetry Dispatch over UART0 (C3 ESP-NOW) and USB CDC (Pi 3B+)
   if (now - last_telem_ms >= 20) {
     last_telem_ms = now;
 
@@ -481,31 +500,31 @@ void loop1() {
     size_t frame_len = rover_pack_frame(MSG_TELEM, &t, sizeof(t), tx_frame, sizeof(tx_frame));
     if (frame_len > 0) {
       Serial1.write(tx_frame, frame_len);
-      Serial2.write(tx_frame, frame_len);
       if (Serial) {
         Serial.write(tx_frame, frame_len);
       }
     }
   }
 
-  // 4. Periodic 5 Hz ASCII Telemetry on USB CDC and Serial2 (Pi 3B+ Fallback)
+  // 4. Periodic 5 Hz ASCII Telemetry on USB CDC
   if (now - last_ascii_tel_ms >= 200) {
     last_ascii_tel_ms = now;
     mutex_enter_blocking(&data_mutex);
     float hd = shared_heading;
-    uint16_t tf = shared_telem.tofMm[0];
-    uint16_t tr = shared_telem.tofMm[1];
+    uint16_t u0 = shared_telem.usMm[0];
+    uint16_t u1 = shared_telem.usMm[1];
+    uint16_t tf0 = shared_telem.tofMm[0];
+    uint16_t tf1 = shared_telem.tofMm[1];
+    uint16_t tf2 = shared_telem.tofMm[2];
+    uint16_t tf3 = shared_telem.tofMm[3];
+    uint16_t tf4 = shared_telem.tofMm[4];
     uint16_t st = shared_telem.batMv;
     mutex_exit(&data_mutex);
 
-    // Standard R,<hdg>,<uMm>,<tof_front>,<tof_rear>,<mode>\n legacy format
-    char r_line[64];
-    int r_len = snprintf(r_line, sizeof(r_line), "R,%.2f,0,%u,%u,%d\n", hd, tf, tr, (int)st);
-    if (r_len > 0) {
-      Serial2.write((const uint8_t *)r_line, r_len);
-      if (Serial) {
-        Serial.write((const uint8_t *)r_line, r_len);
-      }
+    char r_line[96];
+    int r_len = snprintf(r_line, sizeof(r_line), "R,%.2f,%u,%u,%u,%u,%u,%u,%u,%d\n", hd, u0, u1, tf0, tf1, tf2, tf3, tf4, (int)st);
+    if (r_len > 0 && Serial) {
+      Serial.write((const uint8_t *)r_line, r_len);
     }
   }
 }

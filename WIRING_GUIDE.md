@@ -212,117 +212,128 @@ These are connected directly on the Waveshare PCB traces:
 
 ---
 
-### 3. Rover ESP32 Pinout & Wiring
+### 3. Rover Pico (RP2040 DIP-40), ESP32-C3 SuperMini & Pi 3B+ Wiring
 
-The Rover uses a standard ESP32 DevKit connected to an RP2040 motor coprocessor, with added **MPU6050** and **Magnetometer** modules.
+The onboard rover architecture features a high-performance distributed processing topology:
+- **Raspberry Pi Pico (RP2040 DIP-40):** Primary hard real-time vehicle controller. Manages 4-wheel mecanum kinematics, 20kHz silent PWM motor drives, 5x VL53L0X ToF sensors (`0x31..0x35`), 2x Lateral Ultrasonic sensors, MPU6050 (`0x68`), MMC5603 (`0x30`), Pan/Tilt MG90S gimbal servos (`GP4/GP5`), and hardware-level reactive crash protection. Communicates with Pi 3B+ via primary USB CDC Serial (`/dev/ttyACM0`).
+- **ESP32-C3 SuperMini:** Dedicated 2.4GHz wireless bridge for ESP-NOW (S3 Air Remote 40Hz) and Wi-Fi UDP fallback. Drives 40x WS2812 RGB LED strip/matrix on `GPIO 5`. Bridges to RP2040 via UART0 (`GP0/GP1` <-> `GPIO 20/21` @ 921,600 baud).
+- **Raspberry Pi 3B+:** Companion computer running Linux/ROS 2, Arducam IMX519 camera, 2x INMP441 stereo I2S audio capture, MAX98357A I2S audio playback, and connects to Xiaozhi Voice Hub at `ws://192.168.0.111/ws/xiaozhi`.
 
 ```
                                   +-----------------------+
-                                  |     ESP32 DEVKIT      |
+                                  |   RP2040 PICO DIP-40  |
                                   |                       |
-RP2040 GP0 (TX) ──────────────────┤ GPIO 16 (RX2)         |
-RP2040 GP1 (RX) ◀─────────────────┤ GPIO 17 (TX2)         |
+C3 SuperMini GPIO 20 (RX) ◀───────┤ GP0 (UART0 TX 921.6k) |
+C3 SuperMini GPIO 21 (TX) ────────┤ GP1 (UART0 RX 921.6k) |
                                   |                       |
-MPU6050 SDA  ─────┬───────────────┤ GPIO 21 (I2C SDA)     |
-MAG SDA      ─────┘               |                       |
+MPU6050 / MMC5603 / 5x ToF SDA ───┤ GP2 (I2C1 SDA)        |
+MPU6050 / MMC5603 / 5x ToF SCL ───┤ GP3 (I2C1 SCL)        |
                                   |                       |
-MPU6050 SCL  ─────┬───────────────┤ GPIO 22 (I2C SCL)     |
-MAG SCL      ─────┘               |                       |
+Gimbal Pan Servo (MG90S) ◀────────┤ GP4 (PWM2 A)          |
+Gimbal Tilt Servo (MG90S) ◀───────┤ GP5 (PWM2 B)          |
                                   |                       |
-3.3V Power Rail ──────────────────┤ 3V3                   |
-Common Ground   ──────────────────┤ GND                   |
+VL53L0X FL XSHUT ◀────────────────┤ GP6                   |
+VL53L0X FR XSHUT ◀────────────────┤ GP7                   |
+VL53L0X RL XSHUT ◀────────────────┤ GP16                  |
+VL53L0X RR XSHUT ◀────────────────┤ GP17                  |
+VL53L0X PT XSHUT ◀────────────────┤ GP18                  |
+                                  |                       |
+Motor FL PWM (IN1/IN2) ◀──────────┤ GP8 / GP9             |
+Motor FR PWM (IN1/IN2) ◀──────────┤ GP10 / GP11           |
+Motor RL PWM (IN1/IN2) ◀──────────┤ GP12 / GP13           |
+Motor RR PWM (IN1/IN2) ◀──────────┤ GP14 / GP15           |
+                                  |                       |
+Ultrasonic Left TRIG ◀────────────┤ GP19                  |
+Ultrasonic Left ECHO ─────────────┤ GP20 (via 1k/2k div)  |
+Ultrasonic Right TRIG ◀───────────┤ GP21                  |
+Ultrasonic Right ECHO ────────────┤ GP22 (via 1k/2k div)  |
+                                  |                       |
+Battery Voltage Monitor ──────────┤ GP26 / ADC0 (200k/100k)|
+HLK-LD2402 Radar OUT ─────────────┤ GP27                  |
+                                  |                       |
+5V Buck Regulator Rail ───────────┤ VSYS (Pin 39)         |
+3.3V Logic Rail Out ──────────────┤ 3V3 (Pin 36)          |
+Common Ground ────────────────────┤ GND (Pins 3,8,13,etc) |
+                                  |                       |
+USB Micro-B ◀═════════════════════╡ USB CDC Serial to Pi  |
                                   +-----------------------+
 ```
 
 ---
 
-#### ESP32 to RP2040 UART Link
+#### RP2040 DIP-40 Pin Assignment Table
 
-The ESP32 communicates with the RP2040 over hardware `Serial2` at 115200 baud:
+| Pin # | Pico Label | Target Peripheral / Signal | Function / Protocol | Notes |
+|:---|:---|:---|:---|:---|
+| **Pin 1** | **GP0** | ESP32-C3 `GPIO 20` (RX) | UART0 TX (921,600 8N1) | Pico Telemetry -> C3 |
+| **Pin 2** | **GP1** | ESP32-C3 `GPIO 21` (TX) | UART0 RX (921,600 8N1) | C3 Commands -> Pico |
+| **Pin 4** | **GP2** | MPU6050, MMC5603, 5x VL53L0X | I2C1 SDA (400kHz) | Shared sensor data line |
+| **Pin 5** | **GP3** | MPU6050, MMC5603, 5x VL53L0X | I2C1 SCL (400kHz) | Shared sensor clock line |
+| **Pin 6** | **GP4** | Pan Servo (MG90S) | 50Hz PWM (1000..2000 µs) | Gimbal Pan |
+| **Pin 7** | **GP5** | Tilt Servo (MG90S) | 50Hz PWM (1000..2000 µs) | Gimbal Tilt |
+| **Pin 9** | **GP6** | VL53L0X #1 XSHUT (FL) | Digital Output (3.3V) | Address -> `0x31` |
+| **Pin 10** | **GP7** | VL53L0X #2 XSHUT (FR) | Digital Output (3.3V) | Address -> `0x32` |
+| **Pin 11** | **GP8** | Motor FL IN1 | 20kHz PWM | Forward H-Bridge |
+| **Pin 12** | **GP9** | Motor FL IN2 | 20kHz PWM | Reverse H-Bridge |
+| **Pin 14** | **GP10** | Motor FR IN1 | 20kHz PWM | Forward H-Bridge |
+| **Pin 15** | **GP11** | Motor FR IN2 | 20kHz PWM | Reverse H-Bridge |
+| **Pin 16** | **GP12** | Motor RL IN1 | 20kHz PWM | Forward H-Bridge |
+| **Pin 17** | **GP13** | Motor RL IN2 | 20kHz PWM | Reverse H-Bridge |
+| **Pin 19** | **GP14** | Motor RR IN1 | 20kHz PWM | Forward H-Bridge |
+| **Pin 20** | **GP15** | Motor RR IN2 | 20kHz PWM | Reverse H-Bridge |
+| **Pin 21** | **GP16** | VL53L0X #3 XSHUT (RL) | Digital Output (3.3V) | Address -> `0x33` |
+| **Pin 22** | **GP17** | VL53L0X #4 XSHUT (RR) | Digital Output (3.3V) | Address -> `0x34` |
+| **Pin 24** | **GP18** | VL53L0X #5 XSHUT (PT) | Digital Output (3.3V) | Address -> `0x35` |
+| **Pin 25** | **GP19** | Left Ultrasonic TRIG | 10 µs Digital Pulse | Trigger Left US |
+| **Pin 26** | **GP20** | Left Ultrasonic ECHO | Input via 1k/2k Divider | Protected from 5V echo |
+| **Pin 27** | **GP21** | Right Ultrasonic TRIG | 10 µs Digital Pulse | Trigger Right US |
+| **Pin 29** | **GP22** | Right Ultrasonic ECHO | Input via 1k/2k Divider | Protected from 5V echo |
+| **Pin 31** | **GP26** | Battery ADC Sense | Analog 0..3.3V | 200k/100k divider ($V_{\text{bat}} = V_{\text{ADC}} \times 3.0$) |
+| **Pin 32** | **GP27** | HLK-LD2402 Radar OUT | Digital Input (active HIGH) | 24GHz human detection |
+| **Pin 36** | **3V3** | I2C Sensors & Logic VCC | 3.3V Clean Rail | Powers 5x ToF, IMU, Mag |
+| **Pin 39** | **VSYS** | 5V 5A Buck Regulator Rail | 5.0V DC Input | Powers Pico onboard SMPS |
+| **USB** | **Micro-B**| Raspberry Pi 3B+ USB Port | USB CDC 12Mbps | `/dev/ttyACM0` primary link |
 
-| ESP32 Pin | RP2040 Pin | Signal Name | Notes |
+---
+
+#### Raspberry Pi 3B+ Audio & Xiaozhi Wiring
+
+| Peripheral | Board Pin | Pi 3B+ Header | Notes |
 |:---|:---|:---|:---|
-| **GPIO 17 (TX2)** | **GP1 (RX)** | ESP32 TX -> RP2040 RX | Motor drive commands (`D,x,y,z,spd`) |
-| **GPIO 16 (RX2)** | **GP0 (TX)** | ESP32 RX <- RP2040 TX | Telemetry line (`T,w0,w1,w2,w3,macro`) |
-| **GND** | **GND** | Common Ground | Essential reference potential |
+| **INMP441 Left Mic** | SCK / WS / SD | GPIO 18 (Pin 12) / GPIO 19 (Pin 35) / GPIO 20 (Pin 38) | L/R tied to GND (Ch 0) |
+| **INMP441 Right Mic**| SCK / WS / SD | Shared with Left Mic | L/R tied to 3.3V (Ch 1) |
+| **MAX98357A Amp** | BCLK / LRC / DIN | GPIO 18 (Pin 12) / GPIO 19 (Pin 35) / GPIO 21 (Pin 40) | 5V power, 3W speaker |
+| **Arducam IMX519** | 15-pin Ribbon | Dedicated CSI Port | Autofocus 16MP Camera |
 
 ---
 
-#### MPU6050 6-Axis IMU Wiring
+### 4. Power Architecture, Dividers & Autonomous Navigation Plan
 
-The MPU6050 provides high-rate angular velocity (`gyroZ`) and acceleration vectors for pitch/roll tilt compensation:
+1. **Power Distribution System:**
+   - **Battery**: 2S LiPo (7.4V nominal) or 3S LiPo (11.1V nominal) with 10A fuse and SPST master toggle switch.
+   - **Main 5V 5A Buck Converter**: Powers Raspberry Pi 3B+ (Pins 2 & 4), RP2040 VSYS (Pin 39), ESP32-C3 5V (VIN), 2x MG90S Servos, 2x HC-SR04P Ultrasonics (5V VCC), and MAX98357A Amp (5V VIN).
+   - **Motor Power**: High-current battery power routed directly to dual L298N/TB6612 motor driver power inputs.
+   - **Common Star Ground**: All ground lines join at a single central copper bus terminal to prevent ground loops.
 
-| MPU6050 Pin | ESP32 Pin | Wire Color Recommendation | Notes |
-|:---|:---|:---|:---|
-| **VCC** | **3V3** | Red | Power from ESP32 3.3V regulator |
-| **GND** | **GND** | Black | Ground |
-| **SCL** | **GPIO 22** | Yellow | Hardware I2C Clock |
-| **SDA** | **GPIO 21** | Green | Hardware I2C Data |
-| **AD0** | **GND** | Black | Sets I2C Address to **0x68** |
-| **INT** | *Not Connected* | - | Polled by FreeRTOS tick loop |
+2. **Echo Pin Voltage Dividers:**
+   - Ultrasonic ECHO pins (5V) connect to RP2040 `GP20` and `GP22` via a 1.0kΩ / 2.0kΩ resistor divider ($V_{\text{out}} = 5\text{V} \times 2 / 3 = 3.33\text{V}$).
 
----
-
-#### Magnetometer (QMC5883L / HMC5883L / GY-271) Wiring
-
-The magnetometer module provides magnetic heading for drift-free field orientation:
-
-| Magnetometer Pin | ESP32 Pin | Wire Color Recommendation | Notes |
-|:---|:---|:---|:---|
-| **VCC** | **3V3** | Red | Power from ESP32 3.3V regulator |
-| **GND** | **GND** | Black | Ground |
-| **SCL** | **GPIO 22** | Yellow | Shared I2C Bus with MPU6050 |
-| **SDA** | **GPIO 21** | Green | Shared I2C Bus with MPU6050 |
-| **DRDY** | *Not Connected* | - | Not required |
-
----
-
-#### Shared I2C Bus Topology & Address Map
-
-Both the MPU6050 and the Magnetometer connect **in parallel** to GPIO 21 and GPIO 22:
-
-```
-ESP32 GPIO 21 (SDA) ──────┬──────────────────────┐
-                          │                      │
-                     [MPU6050 SDA]         [MAG SDA]
-                          │                      │
-ESP32 GPIO 22 (SCL) ──────┼──────────────────────┤
-                          │                      │
-                     [MPU6050 SCL]         [MAG SCL]
-                          │                      │
-ESP32 3V3 ────────────────┼──────────────────────┤
-                          │                      │
-                     [MPU6050 VCC]         [MAG VCC]
-                          │                      │
-ESP32 GND ────────────────┴──────────────────────┘
-                     [MPU6050 GND]         [MAG GND]
-```
-
-**I2C Device Address Map (No Collision)**:
-- `0x68`: MPU6050 Accel/Gyro
-- `0x0D`: QMC5883L Compass (detected automatically by `RoverCompass`)
-- `0x1E`: HMC5883L Compass (detected automatically by `RoverCompass`)
-
-> **Pull-Up Resistors**: Both GY-521 (MPU6050) and GY-271/273 (Magnetometer) breakout boards include onboard 4.7kΩ pull-up resistors to 3.3V. When wired together in parallel, the effective pull-up resistance is ~2.35kΩ, which is ideal for high-speed 400kHz I2C operation without adding external resistors.
-
----
-
-### 4. Power Architecture, Grounds & Brownout Prevention
-
-1. **Dedicated Motor Power Rail vs. Logic Rail**:
-   - The RP2040 and motors must be powered from the high-current battery pack.
-   - The ESP32 logic controller should have a 100µF–470µF electrolytic decoupling capacitor across its 3.3V and GND rails to absorb voltage sags during motor acceleration spikes.
-   - **All grounds MUST be bonded together**: ESP32 GND, RP2040 GND, Motor Driver GND, and Battery (-) must meet at a central star ground.
-
-2. **ADC1 Only Rule on Remote**:
-   - ESP32-S3 has two ADCs: ADC1 (GPIO 1–10) and ADC2 (GPIO 11–20).
-   - During Wi-Fi/ESP-NOW packet transmission, the Wi-Fi modem locks the ADC2 controller. Any reading from ADC2 will return either 0 or corrupted spikes.
-   - For this reason, the joystick potentiometers are wired strictly to **GPIO 2 (ADC1_CH1)** and **GPIO 4 (ADC1_CH3)**.
-
-3. **Remote Battery Circuit**:
-   - Connect a 3.7V LiPo cell to the JST battery connector or `VBAT` (P2 Pin 14) and `GND`.
-   - The onboard charger charges via the USB-C port.
-   - The onboard voltage divider on GPIO 5 automatically monitors cell voltage.
+3. **Autonomous Navigation Architecture Plan:**
+   - **Layer 1: Hard Real-Time Reactive Crash Protection (RP2040 Firmware, 50Hz):**
+     - Forward Emergency Brake: < 180mm (FL, FR, PT ToF) -> clamps forward velocity to 0.
+     - Rear Emergency Brake: < 180mm (RL, RR ToF) -> clamps reverse velocity to 0.
+     - Lateral Strafe Stops: < 140mm (Left/Right US) -> clamps lateral strafe velocity to 0.
+   - **Layer 2: Real-Time Polar Obstacle Histogram (Web Telemetry Server, 20Hz):**
+     - 12-sector polar histogram decaying at 0.96/tick, raycast from 5 ToFs + 2 Ultrasonics + camera depth.
+   - **Layer 3: ROS 2 / Nav2 Full SLAM & Global Path Planning (Host Server `192.168.0.111`):**
+     - Virtual LIDAR `/scan` generated by `tof_laserscan_publisher.py` projecting all 5 ToFs and 2 Ultrasonics into LaserScan ranges.
+     - Static TF tree with chassis dimensions ($200\text{mm} \times 155\text{mm}$, wheelbase $170\text{mm}$, track $138\text{mm}$, wheel radius $33.5\text{mm}$, sensor height $94\text{mm}$).
+     - Nav2 Smac/DWB costmaps and collision-free path planning.
+   - **Layer 4: Xiaozhi Voice Autonomy & Follower (Pi 3B+ -> Host):**
+     - OpenWakeWord triggers on "rover".
+     - 2-mic GCC-PHAT computes speaker azimuth (-90° to +90°).
+     - `voice_follower_node.py` FSM: IDLE_LISTEN -> COMPUTE_BEARING -> ROTATE_TO_SPEAKER -> RADAR_ACQUIRE -> APPROACH_HUMAN (stops smoothly at 1.0m) -> ARRIVED_HOLD.
+     - Full natural conversational control via `ws://192.168.0.111/ws/xiaozhi`.
 
 ---
 

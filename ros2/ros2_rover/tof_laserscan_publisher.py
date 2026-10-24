@@ -46,36 +46,83 @@ class TofLaserScanPublisher(Node):
         self.num_beams = self.get_parameter('scan_beams').value
 
         # Sensor positions in body frame (base_link)
-        # Fixed Front ToF: 0 deg, +11 cm from center (+0.110m, 0.0m)
-        self.tof_front_x = 0.110
+        # 5x VL53L0X Time-of-Flight Sensors
+        self.tof_fl_x = 0.0800
+        self.tof_fl_y = 0.0696
+        self.tof_fl_yaw_rad = 0.0
+
+        self.tof_fr_x = 0.0800
+        self.tof_fr_y = -0.0696
+        self.tof_fr_yaw_rad = 0.0
+
+        self.tof_rl_x = -0.0800
+        self.tof_rl_y = 0.0696
+        self.tof_rl_yaw_rad = 2.356194  # +135 deg
+
+        self.tof_rr_x = -0.0800
+        self.tof_rr_y = -0.0696
+        self.tof_rr_yaw_rad = -2.356194  # -135 deg
+
+        self.tof_pt_x = 0.0800
+        self.tof_pt_y = 0.0
+        self.tof_pt_yaw_rad = 0.0
+
+        # Legacy positions
+        self.tof_front_x = 0.0800
         self.tof_front_y = 0.0
         self.tof_front_yaw_rad = 0.0
 
-        # Fixed Rear ToF: 180 deg, -10 cm from center (-0.100m, 0.0m)
-        self.tof_rear_x = -0.100
+        self.tof_rear_x = -0.0800
         self.tof_rear_y = 0.0
         self.tof_rear_yaw_rad = math.pi
 
+        # 2x Ultrasonic Sensors
+        self.us_l_x = 0.0
+        self.us_l_y = 0.0515
+        self.us_l_yaw_rad = 1.570796  # +90 deg
+
+        self.us_r_x = 0.0
+        self.us_r_y = -0.0515
+        self.us_r_yaw_rad = -1.570796  # -90 deg
+
         # Latest readings (in meters, 0.0 = invalid / out of range)
+        self.cur_tof_fl_m = 0.0
+        self.cur_tof_fr_m = 0.0
+        self.cur_tof_rl_m = 0.0
+        self.cur_tof_rr_m = 0.0
+        self.cur_tof_pt_m = 0.0
+        self.cur_us_l_m = 0.0
+        self.cur_us_r_m = 0.0
+
+        # Legacy aliases
         self.cur_tof_f_m = 0.0
         self.cur_tof_r_m = 0.0
-        self.cur_tof_l_m = 0.0  # legacy alias
-        self.cur_us_m = 0.0     # legacy alias
+        self.cur_tof_l_m = 0.0
+        self.cur_us_m = 0.0
 
         # ROS 2 Publishers
         self.pub_scan = self.create_publisher(LaserScan, '/scan', 10)
+        self.pub_tof_fl_range = self.create_publisher(Range, '/sensors/tof_fl/range', 10)
+        self.pub_tof_fr_range = self.create_publisher(Range, '/sensors/tof_fr/range', 10)
+        self.pub_tof_rl_range = self.create_publisher(Range, '/sensors/tof_rl/range', 10)
+        self.pub_tof_rr_range = self.create_publisher(Range, '/sensors/tof_rr/range', 10)
+        self.pub_tof_pt_range = self.create_publisher(Range, '/sensors/tof_pantilt/range', 10)
+        self.pub_us_l_range   = self.create_publisher(Range, '/sensors/ultrasonic_left/range', 10)
+        self.pub_us_r_range   = self.create_publisher(Range, '/sensors/ultrasonic_right/range', 10)
+
+        # Backwards compatibility publishers
         self.pub_tof_front_range = self.create_publisher(Range, '/sensors/tof_front/range', 10)
         self.pub_tof_rear_range  = self.create_publisher(Range, '/sensors/tof_rear/range', 10)
-        self.pub_tof_l_range     = self.create_publisher(Range, '/sensors/tof_left/range', 10)   # backwards compat
-        self.pub_tof_r_range     = self.create_publisher(Range, '/sensors/tof_right/range', 10)  # backwards compat
-        self.pub_us_range        = self.create_publisher(Range, '/sensors/ultrasonic/range', 10) # backwards compat
+        self.pub_tof_l_range     = self.create_publisher(Range, '/sensors/tof_left/range', 10)
+        self.pub_tof_r_range     = self.create_publisher(Range, '/sensors/tof_right/range', 10)
+        self.pub_us_range        = self.create_publisher(Range, '/sensors/ultrasonic/range', 10)
 
         # Optional ROS 2 Subscriber fallback for range topics
         self.sub_tof_front = self.create_subscription(Range, '/sensors/tof_front', self._cb_tof_f, 10)
         self.sub_tof_rear  = self.create_subscription(Range, '/sensors/tof_rear', self._cb_tof_rear, 10)
         self.sub_tof_l     = self.create_subscription(Range, '/sensors/tof_left', self._cb_tof_l, 10)
         self.sub_tof_r     = self.create_subscription(Range, '/sensors/tof_right', self._cb_tof_r, 10)
-        self.sub_us = self.create_subscription(Range, '/sensors/ultrasonic', self._cb_us, 10)
+        self.sub_us        = self.create_subscription(Range, '/sensors/ultrasonic', self._cb_us, 10)
 
         # Non-blocking UDP socket to receive live packets directly from rover
         self.sock: Optional[socket.socket] = None
@@ -93,18 +140,17 @@ class TofLaserScanPublisher(Node):
         self.timer = self.create_timer(dt, self._on_timer)
 
     def _cb_tof_f(self, msg: Range):
-        if self.min_range <= msg.range <= self.max_range:
-            self.cur_tof_f_m = msg.range
-            self.cur_tof_l_m = msg.range
-        else:
-            self.cur_tof_f_m = 0.0
-            self.cur_tof_l_m = 0.0
+        val = msg.range if (self.min_range <= msg.range <= self.max_range) else 0.0
+        self.cur_tof_fl_m = val
+        self.cur_tof_fr_m = val
+        self.cur_tof_f_m = val
+        self.cur_tof_l_m = val
 
     def _cb_tof_rear(self, msg: Range):
-        if self.min_range <= msg.range <= self.max_range:
-            self.cur_tof_r_m = msg.range
-        else:
-            self.cur_tof_r_m = 0.0
+        val = msg.range if (self.min_range <= msg.range <= self.max_range) else 0.0
+        self.cur_tof_rl_m = val
+        self.cur_tof_rr_m = val
+        self.cur_tof_r_m = val
 
     def _cb_tof_l(self, msg: Range):
         self._cb_tof_f(msg)
@@ -113,7 +159,10 @@ class TofLaserScanPublisher(Node):
         self._cb_tof_rear(msg)
 
     def _cb_us(self, msg: Range):
-        pass
+        val = msg.range if (self.min_range <= msg.range <= self.max_range) else 0.0
+        self.cur_us_l_m = val
+        self.cur_us_r_m = val
+        self.cur_us_m = val
 
     def _poll_udp(self):
         """Reads UDP telemetry packets from RP2040 rover."""
@@ -124,22 +173,44 @@ class TofLaserScanPublisher(Node):
                 data, _ = self.sock.recvfrom(2048)
                 txt = data.decode('utf-8', errors='ignore').strip()
                 if txt.startswith("R,"):
-                    # Format: R,heading,ultraMm,tofMm[0],tofMm[1],mode
                     parts = txt.split(",")
-                    if len(parts) >= 5:
+                    if len(parts) >= 10:
+                        # Expanded Format: R,<hdg>,<uL>,<uR>,<tfFL>,<tfFR>,<tfRL>,<tfRR>,<tfPT>,<mode>
+                        def parse_mm(val_str):
+                            try:
+                                v = float(val_str)
+                                return (v / 1000.0) if (25 <= v <= 2000) else 0.0
+                            except ValueError:
+                                return 0.0
+
+                        self.cur_us_l_m  = parse_mm(parts[2])
+                        self.cur_us_r_m  = parse_mm(parts[3])
+                        self.cur_tof_fl_m = parse_mm(parts[4])
+                        self.cur_tof_fr_m = parse_mm(parts[5])
+                        self.cur_tof_rl_m = parse_mm(parts[6])
+                        self.cur_tof_rr_m = parse_mm(parts[7])
+                        self.cur_tof_pt_m = parse_mm(parts[8])
+
+                        # Set backwards-compatibility properties
+                        self.cur_tof_f_m = self.cur_tof_fl_m or self.cur_tof_fr_m
+                        self.cur_tof_l_m = self.cur_tof_f_m
+                        self.cur_tof_r_m = self.cur_tof_rl_m or self.cur_tof_rr_m
+                        self.cur_us_m = self.cur_us_l_m
+                    elif len(parts) >= 5:
+                        # Legacy Format: R,heading,ultraMm,tofMm[0],tofMm[1],mode
                         tof_f_mm = float(parts[3])
                         tof_r_mm = float(parts[4])
+                        f_m = (tof_f_mm / 1000.0) if (25 <= tof_f_mm <= 2000) else 0.0
+                        r_m = (tof_r_mm / 1000.0) if (25 <= tof_r_mm <= 2000) else 0.0
 
-                        if 25 <= tof_f_mm <= 2000:
-                            self.cur_tof_f_m = tof_f_mm / 1000.0
-                        else:
-                            self.cur_tof_f_m = 0.0
-                        self.cur_tof_l_m = self.cur_tof_f_m
+                        self.cur_tof_fl_m = f_m
+                        self.cur_tof_fr_m = f_m
+                        self.cur_tof_f_m = f_m
+                        self.cur_tof_l_m = f_m
 
-                        if 25 <= tof_r_mm <= 2000:
-                            self.cur_tof_r_m = tof_r_mm / 1000.0
-                        else:
-                            self.cur_tof_r_m = 0.0
+                        self.cur_tof_rl_m = r_m
+                        self.cur_tof_rr_m = r_m
+                        self.cur_tof_r_m = r_m
             except (BlockingIOError, socket.error):
                 break
 
@@ -151,33 +222,47 @@ class TofLaserScanPublisher(Node):
         angle_from_center = math.atan2(y_hit, x_hit)
         return range_from_center, angle_from_center
 
+    def _create_range_msg(self, frame_id: str, dist_m: float, now, fov: float, rad_type: int) -> Range:
+        r = Range()
+        r.header.stamp = now
+        r.header.frame_id = frame_id
+        r.radiation_type = rad_type
+        r.field_of_view = fov
+        r.min_range = self.min_range
+        r.max_range = self.max_range
+        r.range = dist_m if dist_m > 0 else float('inf')
+        return r
+
     def _on_timer(self):
         self._poll_udp()
         now = self.get_clock().now().to_msg()
 
-        # 1. Publish sensor_msgs/msg/Range for ToF Front
-        r_f = Range()
-        r_f.header.stamp = now
-        r_f.header.frame_id = 'tof_front_link'
-        r_f.radiation_type = Range.INFRARED
-        r_f.field_of_view = self.tof_fov
-        r_f.min_range = self.min_range
-        r_f.max_range = self.max_range
-        r_f.range = self.cur_tof_f_m if self.cur_tof_f_m > 0 else float('inf')
-        self.pub_tof_front_range.publish(r_f)
-        self.pub_tof_l_range.publish(r_f)
+        # 1. Publish Range topics for 5x ToF
+        r_fl = self._create_range_msg('tof_fl_link', self.cur_tof_fl_m, now, self.tof_fov, Range.INFRARED)
+        r_fr = self._create_range_msg('tof_fr_link', self.cur_tof_fr_m, now, self.tof_fov, Range.INFRARED)
+        r_rl = self._create_range_msg('tof_rl_link', self.cur_tof_rl_m, now, self.tof_fov, Range.INFRARED)
+        r_rr = self._create_range_msg('tof_rr_link', self.cur_tof_rr_m, now, self.tof_fov, Range.INFRARED)
+        r_pt = self._create_range_msg('tof_pantilt_link', self.cur_tof_pt_m, now, self.tof_fov, Range.INFRARED)
 
-        # 2. Publish sensor_msgs/msg/Range for ToF Rear
-        r_r = Range()
-        r_r.header.stamp = now
-        r_r.header.frame_id = 'tof_rear_link'
-        r_r.radiation_type = Range.INFRARED
-        r_r.field_of_view = self.tof_fov
-        r_r.min_range = self.min_range
-        r_r.max_range = self.max_range
-        r_r.range = self.cur_tof_r_m if self.cur_tof_r_m > 0 else float('inf')
-        self.pub_tof_rear_range.publish(r_r)
-        self.pub_tof_r_range.publish(r_r)
+        self.pub_tof_fl_range.publish(r_fl)
+        self.pub_tof_fr_range.publish(r_fr)
+        self.pub_tof_rl_range.publish(r_rl)
+        self.pub_tof_rr_range.publish(r_rr)
+        self.pub_tof_pt_range.publish(r_pt)
+
+        # Legacy ToF publishers
+        self.pub_tof_front_range.publish(r_fl)
+        self.pub_tof_l_range.publish(r_fl)
+        self.pub_tof_rear_range.publish(r_rl)
+        self.pub_tof_r_range.publish(r_rr)
+
+        # 2. Publish Range topics for 2x Ultrasonic
+        us_fov = 0.52  # ~30 deg beam cone
+        r_ul = self._create_range_msg('ultrasonic_left_link', self.cur_us_l_m, now, us_fov, Range.ULTRASONIC)
+        r_ur = self._create_range_msg('ultrasonic_right_link', self.cur_us_r_m, now, us_fov, Range.ULTRASONIC)
+        self.pub_us_l_range.publish(r_ul)
+        self.pub_us_r_range.publish(r_ur)
+        self.pub_us_range.publish(r_ul)
 
         # 3. Synthesize 360-degree 2D LaserScan projected onto /scan
         scan = LaserScan()
@@ -203,13 +288,23 @@ class TofLaserScanPublisher(Node):
                 if r < scan.ranges[b_idx]:
                     scan.ranges[b_idx] = r
 
-        # Project Front ToF (0 deg, 11cm from center)
-        if self.cur_tof_f_m > 0:
-            put_hit(self.tof_front_x, self.tof_front_y, self.tof_front_yaw_rad, self.cur_tof_f_m, spread_rad=0.15)
+        # Project all 5 ToF sensors
+        if self.cur_tof_fl_m > 0:
+            put_hit(self.tof_fl_x, self.tof_fl_y, self.tof_fl_yaw_rad, self.cur_tof_fl_m, spread_rad=0.12)
+        if self.cur_tof_fr_m > 0:
+            put_hit(self.tof_fr_x, self.tof_fr_y, self.tof_fr_yaw_rad, self.cur_tof_fr_m, spread_rad=0.12)
+        if self.cur_tof_rl_m > 0:
+            put_hit(self.tof_rl_x, self.tof_rl_y, self.tof_rl_yaw_rad, self.cur_tof_rl_m, spread_rad=0.12)
+        if self.cur_tof_rr_m > 0:
+            put_hit(self.tof_rr_x, self.tof_rr_y, self.tof_rr_yaw_rad, self.cur_tof_rr_m, spread_rad=0.12)
+        if self.cur_tof_pt_m > 0:
+            put_hit(self.tof_pt_x, self.tof_pt_y, self.tof_pt_yaw_rad, self.cur_tof_pt_m, spread_rad=0.12)
 
-        # Project Rear ToF (180 deg, -10cm from center)
-        if self.cur_tof_r_m > 0:
-            put_hit(self.tof_rear_x, self.tof_rear_y, self.tof_rear_yaw_rad, self.cur_tof_r_m, spread_rad=0.15)
+        # Project 2 Lateral Ultrasonic sensors
+        if self.cur_us_l_m > 0:
+            put_hit(self.us_l_x, self.us_l_y, self.us_l_yaw_rad, self.cur_us_l_m, spread_rad=0.20)
+        if self.cur_us_r_m > 0:
+            put_hit(self.us_r_x, self.us_r_y, self.us_r_yaw_rad, self.cur_us_r_m, spread_rad=0.20)
 
         self.pub_scan.publish(scan)
 

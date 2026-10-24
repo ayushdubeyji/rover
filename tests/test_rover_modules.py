@@ -646,6 +646,39 @@ class TestProtocolAndStreamIsolation(unittest.TestCase):
         self.assertEqual(unpacked_mask, 0x1F)
         self.assertEqual([c0, c1, c2, c3], counts)
 
+    def test_telem_pkt_54byte_serialization(self):
+        # Primary Telemetry Packet: 54 bytes (2x US + 5x ToF)
+        fmt = "<BB4h3h3h2H5H4h2hHBBH"
+        self.assertEqual(struct.calcsize(fmt), 54)
+
+        magic = 0xA7
+        pkt_type = 8  # PKT_TELEM
+        q = (16384, 0, 0, 0)
+        gyro = (0, 0, 0)
+        acc = (0, 0, 1000)
+        us = (450, 620)  # Left US, Right US
+        tof = (120, 140, 310, 330, 500)  # FL, FR, RL, RR, Pan-Tilt
+        wheel = (100, 100, 100, 100)
+        pos = (15, 25)
+        bat = 11800
+        cal = 0x07
+        mag = 95
+        seq = 1042
+
+        packed = struct.pack(fmt, magic, pkt_type, *q, *gyro, *acc, *us, *tof, *wheel, *pos, bat, cal, mag, seq)
+        self.assertEqual(len(packed), 54)
+
+        unpacked = struct.unpack(fmt, packed)
+        self.assertEqual(unpacked[0], magic)
+        self.assertEqual(unpacked[1], pkt_type)
+        self.assertEqual(unpacked[2:6], q)
+        self.assertEqual(unpacked[12:14], us)
+        self.assertEqual(unpacked[14:19], tof)
+        self.assertEqual(unpacked[26], cal)
+        self.assertEqual(unpacked[27], mag)
+        self.assertEqual(unpacked[28], seq)
+
+
 
 class TestAutonomyAndCrashProtection(unittest.TestCase):
     def apply_crash_protection(self, y: float, cur_spd: float, dF: int, dR: int,
@@ -716,6 +749,83 @@ class TestAutonomyAndCrashProtection(unittest.TestCase):
                                                impact_dir=1, impact_until=now_ms + 500, now_ms=now_ms)
         self.assertEqual(y_reflex, -0.30, "Front collision reflex must enforce reverse step")
 
+    def test_chassis_and_sensor_geometry_specs(self):
+        # Chassis physical dimensions
+        chassis_len_mm = 200.0
+        chassis_wid_mm = 155.0
+        clearance_mm = 11.0
+        wheel_diam_mm = 67.0
+        wheel_radius_mm = wheel_diam_mm / 2.0  # 33.5 mm
+        wheel_width_mm = 35.3
+        wheelbase_mm = 170.0
+        track_width_mm = 138.0
+
+        self.assertEqual(chassis_len_mm, 200.0)
+        self.assertEqual(chassis_wid_mm, 155.0)
+        self.assertEqual(clearance_mm, 11.0)
+        self.assertEqual(wheel_radius_mm, 33.5)
+        self.assertEqual(wheel_width_mm, 35.3)
+        self.assertEqual(wheelbase_mm, 170.0)
+        self.assertEqual(track_width_mm, 138.0)
+
+        # 4 Corner ToFs: 69.6 mm lateral, 80 mm longitudinal
+        tof_fl = (-69.6, 94.0, -80.0)
+        tof_fr = (+69.6, 94.0, -80.0)
+        tof_rl = (-69.6, 94.0, +80.0)
+        tof_rr = (+69.6, 94.0, +80.0)
+        self.assertEqual(tof_fl[1], 94.0)
+        self.assertEqual(abs(tof_fl[0]), 69.6)
+        self.assertEqual(abs(tof_fl[2]), 80.0)
+
+        # 2 Lateral Ultrasonics: 51.5 mm lateral, 0 mm longitudinal, 94 mm height
+        us_left = (-51.5, 94.0, 0.0)
+        us_right = (+51.5, 94.0, 0.0)
+        self.assertEqual(us_left[0], -51.5)
+        self.assertEqual(us_right[0], +51.5)
+        self.assertEqual(us_left[1], 94.0)
+        self.assertEqual(us_right[1], 94.0)
+
+    def test_multisensor_crash_protection_5tof_2us(self):
+        def multi_crash(x, y, tof_mm, us_mm):
+            # Front: min of FL, FR, PT
+            dF_cands = [tof_mm[0], tof_mm[1]]
+            if tof_mm[4] >= 30: dF_cands.append(tof_mm[4])
+            valid_f = [d for d in dF_cands if d >= 30]
+            dF = min(valid_f) if valid_f else 0
+
+            # Rear: min of RL, RR
+            valid_r = [d for d in [tof_mm[2], tof_mm[3]] if d >= 30]
+            dR = min(valid_r) if valid_r else 0
+
+            y_out = self.apply_crash_protection(y, 50.0, dF, dR)
+            x_out = x
+
+            # Lateral ultrasonic protection
+            if x < 0.0 and us_mm[0] >= 30 and us_mm[0] <= 140:
+                x_out = 0.0
+            if x > 0.0 and us_mm[1] >= 30 and us_mm[1] <= 140:
+                x_out = 0.0
+
+            return x_out, y_out
+
+        # FL obstacle at 120mm triggers forward stop
+        x_res, y_res = multi_crash(0.0, 1.0, [120, 1500, 1500, 1500, 0], [500, 500])
+        self.assertEqual(y_res, 0.0)
+
+        # Left ultrasonic obstacle at 80mm triggers strafe left stop
+        x_res, y_res = multi_crash(-1.0, 0.0, [1500, 1500, 1500, 1500, 0], [80, 500])
+        self.assertEqual(x_res, 0.0)
+
+        # Right ultrasonic obstacle at 90mm triggers strafe right stop
+        x_res, y_res = multi_crash(1.0, 0.0, [1500, 1500, 1500, 1500, 0], [500, 90])
+        self.assertEqual(x_res, 0.0)
+
+        # Clear space allows motion
+        x_res, y_res = multi_crash(1.0, 1.0, [1500, 1500, 1500, 1500, 0], [500, 500])
+        self.assertEqual(x_res, 1.0)
+        self.assertEqual(y_res, 1.0)
+
 
 if __name__ == "__main__":
     unittest.main()
+
