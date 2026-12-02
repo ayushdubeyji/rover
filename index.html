@@ -401,17 +401,47 @@
             </button>
         </div>
 
-        <!-- Card 2: Dual Virtual Joysticks -->
-        <div class="card">
-            <div class="card-title">Omnidirectional Control</div>
-            <div class="joystick-container">
-                <div class="joystick-zone" id="joy-trans">
-                    <div class="joystick-knob" id="knob-trans"></div>
-                    <div class="joystick-label">Translation (VX / VY)</div>
+        <!-- Card 2: Hardware S3 Controller Telemetry & 2D Gimbal Servos -->
+        <div class="card" id="card-hardware-controls">
+            <div class="card-title" style="display: flex; justify-content: space-between; align-items: center;">
+                <span>Hardware Controller & 2D Gimbal</span>
+                <span id="host-remote-mode-pill" class="badge" style="background: rgba(16, 185, 129, 0.2); color: #10b981; border: 1px solid #10b981; font-size: 0.72rem; padding: 2px 8px; font-weight: bold; border-radius: 4px;">S3: DRIVE MODE</span>
+            </div>
+
+            <!-- Hardware S3 Remote Link & Sensor Status -->
+            <div style="background: rgba(15, 23, 42, 0.7); border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; margin-bottom: 10px; display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 6px; text-align: center; font-family: monospace; font-size: 0.72rem;">
+                <div>
+                    <div style="color: #64748b; font-size: 0.65rem;">JOYSTICK</div>
+                    <div style="color: #4ade80; font-weight: bold;">ESP-NOW DIRECT</div>
                 </div>
-                <div class="joystick-zone" id="joy-rot">
-                    <div class="joystick-knob" id="knob-rot"></div>
-                    <div class="joystick-label">Rotation (VZ)</div>
+                <div>
+                    <div style="color: #64748b; font-size: 0.65rem;">ROTARY ENCODER</div>
+                    <div style="color: #38bdf8; font-weight: bold;">MOUSE SCROLL</div>
+                </div>
+                <div>
+                    <div style="color: #64748b; font-size: 0.65rem;">SWITCH / PTT</div>
+                    <div style="color: #f59e0b; font-weight: bold;">MODE / WAKE</div>
+                </div>
+            </div>
+
+            <!-- Interactive 2D Gimbal Touch Canvas & Jog Controls -->
+            <div style="display: flex; gap: 12px; align-items: center; justify-content: space-between;">
+                <div style="position: relative; width: 130px; height: 110px; background: rgba(10, 15, 29, 0.9); border: 1px solid rgba(56, 189, 248, 0.35); border-radius: 8px; overflow: hidden;">
+                    <canvas id="gimbal-2d-canvas" width="130" height="110" style="width: 100%; height: 100%; cursor: crosshair;"></canvas>
+                </div>
+                <div style="flex: 1; display: flex; flex-direction: column; gap: 6px;">
+                    <div style="display: flex; justify-content: space-between; font-family: monospace; font-size: 0.75rem;">
+                        <span style="color: #64748b;">Pan / Tilt:</span>
+                        <span id="gimbal-pos-readout" style="color: #38bdf8; font-weight: bold;">1500 us / 1500 us</span>
+                    </div>
+                    <div style="display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px;">
+                        <button class="mode-btn" style="padding: 4px;" onclick="setGimbalPreset(1500, 1500)">Center</button>
+                        <button class="mode-btn" style="padding: 4px;" onclick="setGimbalPreset(1500, 1250)">Horizon</button>
+                        <button class="mode-btn" style="padding: 4px;" onclick="setGimbalPreset(1500, 1800)">Ground</button>
+                        <button class="mode-btn" style="padding: 4px;" onclick="setGimbalPreset(1150, 1500)">Look L</button>
+                        <button class="mode-btn" style="padding: 4px;" onclick="setGimbalPreset(1850, 1500)">Look R</button>
+                        <button class="mode-btn" style="padding: 4px; background: rgba(239, 68, 68, 0.2); border-color: #ef4444; color: #fca5a5;" onclick="triggerEStop()">E-STOP</button>
+                    </div>
                 </div>
             </div>
         </div>
@@ -685,7 +715,89 @@
             tilt = parseFloat(document.getElementById('tilt-slider').value);
             document.getElementById('pan-val').innerText = pan + " us";
             document.getElementById('tilt-val').innerText = tilt + " us";
-            sendControl();
+            renderGimbal2DCanvas();
+            if (ws && ws.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify({ type: "pan_tilt", pan: pan, tilt: tilt }));
+            }
+        }
+
+        function renderGimbal2DCanvas() {
+            const canvas = document.getElementById('gimbal-2d-canvas');
+            if (!canvas) return;
+            const ctx = canvas.getContext('2d');
+            const w = canvas.width;
+            const h = canvas.height;
+            ctx.clearRect(0, 0, w, h);
+
+            // Crosshair lines
+            ctx.strokeStyle = 'rgba(56, 189, 248, 0.2)';
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.moveTo(w / 2, 0); ctx.lineTo(w / 2, h);
+            ctx.moveTo(0, h / 2); ctx.lineTo(w, h / 2);
+            ctx.arc(w / 2, h / 2, 25, 0, Math.PI * 2);
+            ctx.stroke();
+
+            // Pan 1000..2000 -> 0..w, Tilt 1000..2000 -> 0..h
+            const nx = Math.max(0, Math.min(1, (pan - 1000) / 1000.0));
+            const ny = Math.max(0, Math.min(1, (tilt - 1000) / 1000.0));
+            const cx = Math.max(6, Math.min(w - 6, nx * w));
+            const cy = Math.max(6, Math.min(h - 6, ny * h));
+
+            ctx.strokeStyle = '#00e5ff';
+            ctx.lineWidth = 1.5;
+            ctx.beginPath();
+            ctx.arc(cx, cy, 7, 0, Math.PI * 2);
+            ctx.stroke();
+            ctx.fillStyle = '#00e5ff';
+            ctx.beginPath();
+            ctx.arc(cx, cy, 2.5, 0, Math.PI * 2);
+            ctx.fill();
+
+            const ro = document.getElementById('gimbal-pos-readout');
+            if (ro) ro.innerText = `${Math.round(pan)} us / ${Math.round(tilt)} us`;
+        }
+
+        function setGimbalPreset(p, t) {
+            pan = p;
+            tilt = t;
+            const pSlider = document.getElementById('pan-slider');
+            const tSlider = document.getElementById('tilt-slider');
+            if (pSlider) pSlider.value = pan;
+            if (tSlider) tSlider.value = tilt;
+            const pVal = document.getElementById('pan-val');
+            const tVal = document.getElementById('tilt-val');
+            if (pVal) pVal.innerText = pan + " us";
+            if (tVal) tVal.innerText = tilt + " us";
+            renderGimbal2DCanvas();
+            if (ws && ws.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify({ type: "pan_tilt", pan: pan, tilt: tilt }));
+            }
+        }
+
+        function setupGimbal2DCanvas() {
+            const canvas = document.getElementById('gimbal-2d-canvas');
+            if (!canvas) return;
+            let isDragging = false;
+            const handlePtr = (clientX, clientY) => {
+                const rect = canvas.getBoundingClientRect();
+                const rx = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+                const ry = Math.max(0, Math.min(1, (clientY - rect.top) / rect.height));
+                setGimbalPreset(Math.round(1000 + rx * 1000), Math.round(1000 + ry * 1000));
+            };
+            canvas.addEventListener('mousedown', (e) => { isDragging = true; handlePtr(e.clientX, e.clientY); });
+            window.addEventListener('mousemove', (e) => { if (isDragging) handlePtr(e.clientX, e.clientY); });
+            window.addEventListener('mouseup', () => { isDragging = false; });
+            canvas.addEventListener('touchstart', (e) => {
+                e.preventDefault();
+                if (e.touches.length > 0) { isDragging = true; handlePtr(e.touches[0].clientX, e.touches[0].clientY); }
+            }, { passive: false });
+            canvas.addEventListener('touchmove', (e) => {
+                e.preventDefault();
+                if (isDragging && e.touches.length > 0) { handlePtr(e.touches[0].clientX, e.touches[0].clientY); }
+            }, { passive: false });
+            window.addEventListener('touchend', () => { isDragging = false; });
+            renderGimbal2DCanvas();
         }
 
         function sendControl() {
@@ -759,16 +871,22 @@
             zone.addEventListener('mousedown', handleStart);
         }
 
-        setupJoystick('joy-trans', 'knob-trans', (normX, normY) => {
-            vx = normY; // forward/backward
-            vy = normX; // strafe left/right
-            sendControl();
-        });
+        if (document.getElementById('joy-trans')) {
+            setupJoystick('joy-trans', 'knob-trans', (normX, normY) => {
+                vx = normY; // forward/backward
+                vy = normX; // strafe left/right
+                sendControl();
+            });
+        }
 
-        setupJoystick('joy-rot', 'knob-rot', (normX, normY) => {
-            vz = -normX * 2.0; // rotation yaw rad/s
-            sendControl();
-        });
+        if (document.getElementById('joy-rot')) {
+            setupJoystick('joy-rot', 'knob-rot', (normX, normY) => {
+                vz = -normX * 2.0; // rotation yaw rad/s
+                sendControl();
+            });
+        }
+
+        setupGimbal2DCanvas();
 
         // Charts & Rolling History Data
         const MAX_POINTS = 60;
@@ -793,6 +911,36 @@
         const chartTickRateCtx = chartTickRateCanvas.getContext('2d');
 
         function updateTelemetryUI(t) {
+            if (t.remote_mode !== undefined) {
+                const pill = document.getElementById('host-remote-mode-pill');
+                if (pill) {
+                    if (t.remote_mode === 'GIMBAL') {
+                        pill.innerText = 'S3: GIMBAL MODE';
+                        pill.style.background = 'rgba(0, 229, 255, 0.2)';
+                        pill.style.color = '#00e5ff';
+                        pill.style.borderColor = '#00e5ff';
+                    } else {
+                        pill.innerText = 'S3: DRIVE MODE';
+                        pill.style.background = 'rgba(16, 185, 129, 0.2)';
+                        pill.style.color = '#10b981';
+                        pill.style.borderColor = '#10b981';
+                    }
+                }
+            }
+            if (t.pan !== undefined && t.tilt !== undefined) {
+                pan = t.pan;
+                tilt = t.tilt;
+                const pSlider = document.getElementById('pan-slider');
+                const tSlider = document.getElementById('tilt-slider');
+                if (pSlider) pSlider.value = pan;
+                if (tSlider) tSlider.value = tilt;
+                const pVal = document.getElementById('pan-val');
+                const tVal = document.getElementById('tilt-val');
+                if (pVal) pVal.innerText = pan + " us";
+                if (tVal) tVal.innerText = tilt + " us";
+                renderGimbal2DCanvas();
+            }
+
             const yawDeg = (t.yaw * 180 / Math.PI).toFixed(1);
             const magDeg = ((t.mag_heading || 0.0) * 180 / Math.PI).toFixed(1);
             const tickRate = (t.tick_rate || 0.0).toFixed(1);
@@ -1818,6 +1966,205 @@
             );
             doaArrow.visible = false;
             roverMesh.add(doaArrow);
+
+            // --- Physical 3D Sensor Hardware Meshes (Mounted on Rover) ---
+            const physicalSensorsGroup = new THREE.Group();
+            physicalSensorsGroup.name = 'physicalSensorsHardware';
+
+            // Helper: Create a detailed VL53L0X ToF module (Purple GY-530 PCB + black IC + laser lens)
+            const createTofModuleMesh = () => {
+                const modGroup = new THREE.Group();
+                const pcbGeo = new THREE.BoxGeometry(0.013, 0.002, 0.018);
+                const pcbMat = new THREE.MeshStandardMaterial({ color: 0x7c3aed, roughness: 0.35, metalness: 0.2 });
+                const pcb = new THREE.Mesh(pcbGeo, pcbMat);
+                modGroup.add(pcb);
+
+                const icGeo = new THREE.BoxGeometry(0.005, 0.0016, 0.005);
+                const icMat = new THREE.MeshStandardMaterial({ color: 0x111827, roughness: 0.2, metalness: 0.8 });
+                const ic = new THREE.Mesh(icGeo, icMat);
+                ic.position.y = 0.0012;
+                modGroup.add(ic);
+
+                const lensGeo = new THREE.BoxGeometry(0.002, 0.0018, 0.002);
+                const lensMat = new THREE.MeshStandardMaterial({ color: 0x10b981, emissive: 0x10b981, emissiveIntensity: 0.8 });
+                const lens = new THREE.Mesh(lensGeo, lensMat);
+                lens.position.set(0, 0.0013, -0.001);
+                modGroup.add(lens);
+
+                const pinsGeo = new THREE.BoxGeometry(0.010, 0.004, 0.0025);
+                const pinsMat = new THREE.MeshStandardMaterial({ color: 0xf59e0b, metalness: 0.9, roughness: 0.2 });
+                const pins = new THREE.Mesh(pinsGeo, pinsMat);
+                pins.position.set(0, -0.002, 0.007);
+                modGroup.add(pins);
+                return modGroup;
+            };
+
+            // 1. Mount 4x VL53L0X ToF Modules at corners
+            const tofFLMesh = createTofModuleMesh();
+            tofFLMesh.position.set(-0.0696, 0.045, -0.080);
+            tofFLMesh.rotation.y = 0.0;
+            physicalSensorsGroup.add(tofFLMesh);
+
+            const tofFRMesh = createTofModuleMesh();
+            tofFRMesh.position.set(+0.0696, 0.045, -0.080);
+            tofFRMesh.rotation.y = 0.0;
+            physicalSensorsGroup.add(tofFRMesh);
+
+            const tofRLMesh = createTofModuleMesh();
+            tofRLMesh.position.set(-0.0696, 0.045, +0.080);
+            tofRLMesh.rotation.y = 3 * Math.PI / 4;
+            physicalSensorsGroup.add(tofRLMesh);
+
+            const tofRRMesh = createTofModuleMesh();
+            tofRRMesh.position.set(+0.0696, 0.045, +0.080);
+            tofRRMesh.rotation.y = -3 * Math.PI / 4;
+            physicalSensorsGroup.add(tofRRMesh);
+
+            // Helper: Create an HC-SR04 Ultrasonic Sonar Module (Blue PCB + dual silver eye transducers)
+            const createUltrasonicModuleMesh = () => {
+                const usGroup = new THREE.Group();
+                const pcbGeo = new THREE.BoxGeometry(0.045, 0.020, 0.002);
+                const pcbMat = new THREE.MeshStandardMaterial({ color: 0x1d4ed8, roughness: 0.4, metalness: 0.1 });
+                const pcb = new THREE.Mesh(pcbGeo, pcbMat);
+                usGroup.add(pcb);
+
+                const transGeo = new THREE.CylinderGeometry(0.0075, 0.0075, 0.012, 16);
+                transGeo.rotateX(Math.PI / 2);
+                const transMat = new THREE.MeshStandardMaterial({ color: 0xe2e8f0, metalness: 0.85, roughness: 0.25 });
+
+                const grillGeo = new THREE.CircleGeometry(0.0062, 16);
+                const grillMat = new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.8 });
+
+                const trans1 = new THREE.Mesh(transGeo, transMat);
+                trans1.position.set(-0.013, 0.0, 0.006);
+                const grill1 = new THREE.Mesh(grillGeo, grillMat);
+                grill1.position.set(-0.013, 0.0, 0.0121);
+                usGroup.add(trans1);
+                usGroup.add(grill1);
+
+                const trans2 = new THREE.Mesh(transGeo, transMat);
+                trans2.position.set(0.013, 0.0, 0.006);
+                const grill2 = new THREE.Mesh(grillGeo, grillMat);
+                grill2.position.set(0.013, 0.0, 0.0121);
+                usGroup.add(trans2);
+                usGroup.add(grill2);
+
+                const oscGeo = new THREE.BoxGeometry(0.008, 0.003, 0.003);
+                const oscMat = new THREE.MeshStandardMaterial({ color: 0x94a3b8, metalness: 0.9, roughness: 0.1 });
+                const osc = new THREE.Mesh(oscGeo, oscMat);
+                osc.position.set(0.0, 0.0, 0.0025);
+                usGroup.add(osc);
+                return usGroup;
+            };
+
+            // 2. Mount 2x HC-SR04 Ultrasonic Sonars on Left and Right flanks
+            const usLeftMesh = createUltrasonicModuleMesh();
+            usLeftMesh.position.set(-0.078, 0.050, 0.0);
+            usLeftMesh.rotation.y = -Math.PI / 2;
+            physicalSensorsGroup.add(usLeftMesh);
+
+            const usRightMesh = createUltrasonicModuleMesh();
+            usRightMesh.position.set(+0.078, 0.050, 0.0);
+            usRightMesh.rotation.y = Math.PI / 2;
+            physicalSensorsGroup.add(usRightMesh);
+
+            // 3. Pan-Tilt Gimbal Turret (Front Center Deck)
+            const gimbalGroup = new THREE.Group();
+            gimbalGroup.position.set(0.0, 0.042, -0.065);
+
+            const servoGeo = new THREE.BoxGeometry(0.023, 0.012, 0.022);
+            const servoMat = new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.5, metalness: 0.5 });
+            const panServo = new THREE.Mesh(servoGeo, servoMat);
+            panServo.position.y = 0.006;
+            gimbalGroup.add(panServo);
+
+            const hornGeo = new THREE.CylinderGeometry(0.004, 0.004, 0.004, 12);
+            const hornMat = new THREE.MeshStandardMaterial({ color: 0xd97706, metalness: 0.9, roughness: 0.2 });
+            const horn = new THREE.Mesh(hornGeo, hornMat);
+            horn.position.y = 0.014;
+            gimbalGroup.add(horn);
+
+            const uFrameGeo = new THREE.BoxGeometry(0.026, 0.024, 0.004);
+            const uFrameMat = new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.4 });
+            const uFrame = new THREE.Mesh(uFrameGeo, uFrameMat);
+            uFrame.position.set(0, 0.026, 0);
+            gimbalGroup.add(uFrame);
+
+            const headGeo = new THREE.BoxGeometry(0.025, 0.022, 0.020);
+            const headMat = new THREE.MeshStandardMaterial({ color: 0x0284c7, roughness: 0.3, metalness: 0.4 });
+            const head = new THREE.Mesh(headGeo, headMat);
+            head.position.set(0, 0.038, -0.002);
+
+            const camLensGeo = new THREE.CylinderGeometry(0.006, 0.007, 0.008, 16);
+            camLensGeo.rotateX(Math.PI / 2);
+            const camLensMat = new THREE.MeshStandardMaterial({ color: 0x10b981, roughness: 0.1, metalness: 0.3 });
+            const camLens = new THREE.Mesh(camLensGeo, camLensMat);
+            camLens.position.set(0, 0, -0.011);
+            head.add(camLens);
+            gimbalGroup.add(head);
+
+            physicalSensorsGroup.add(gimbalGroup);
+
+            // 4. Onboard Electronics Stack (7SEMI Mux, MPU6050, RP2040, C3, XL4015)
+            const muxPcbGeo = new THREE.BoxGeometry(0.032, 0.002, 0.018);
+            const muxPcbMat = new THREE.MeshStandardMaterial({ color: 0x0284c7, roughness: 0.4 });
+            const muxPcb = new THREE.Mesh(muxPcbGeo, muxPcbMat);
+            muxPcb.position.set(-0.028, 0.040, 0.005);
+            const muxChipGeo = new THREE.BoxGeometry(0.010, 0.0018, 0.007);
+            const muxChipMat = new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.2 });
+            const muxChip = new THREE.Mesh(muxChipGeo, muxChipMat);
+            muxChip.position.set(0, 0.0014, 0);
+            muxPcb.add(muxChip);
+            physicalSensorsGroup.add(muxPcb);
+
+            const imuGeo = new THREE.BoxGeometry(0.018, 0.002, 0.018);
+            const imuMat = new THREE.MeshStandardMaterial({ color: 0x0891b2, roughness: 0.3 });
+            const imuMesh = new THREE.Mesh(imuGeo, imuMat);
+            imuMesh.position.set(0.0, 0.040, 0.005);
+            const imuChipGeo = new THREE.BoxGeometry(0.005, 0.0018, 0.005);
+            const imuChip = new THREE.Mesh(imuChipGeo, muxChipMat);
+            imuChip.position.set(0, 0.0014, 0);
+            imuMesh.add(imuChip);
+            physicalSensorsGroup.add(imuMesh);
+
+            const rpGeo = new THREE.BoxGeometry(0.024, 0.002, 0.018);
+            const rpMat = new THREE.MeshStandardMaterial({ color: 0x18181b, roughness: 0.5 });
+            const rpMesh = new THREE.Mesh(rpGeo, rpMat);
+            rpMesh.position.set(0.030, 0.040, 0.005);
+            const usbGeo = new THREE.BoxGeometry(0.007, 0.003, 0.006);
+            const usbMat = new THREE.MeshStandardMaterial({ color: 0xd4d4d8, metalness: 0.9, roughness: 0.2 });
+            const usbMesh = new THREE.Mesh(usbGeo, usbMat);
+            usbMesh.position.set(0, 0.002, -0.009);
+            rpMesh.add(usbMesh);
+            physicalSensorsGroup.add(rpMesh);
+
+            const c3Geo = new THREE.BoxGeometry(0.022, 0.002, 0.018);
+            const c3Mesh = new THREE.Mesh(c3Geo, rpMat);
+            c3Mesh.position.set(0.030, 0.040, 0.035);
+            const antGeo = new THREE.BoxGeometry(0.005, 0.0025, 0.003);
+            const antMat = new THREE.MeshStandardMaterial({ color: 0xfafafa, roughness: 0.9 });
+            const antMesh = new THREE.Mesh(antGeo, antMat);
+            antMesh.position.set(0, 0.002, 0.008);
+            c3Mesh.add(antMesh);
+            physicalSensorsGroup.add(c3Mesh);
+
+            const buckGeo = new THREE.BoxGeometry(0.035, 0.002, 0.020);
+            const buckMat = new THREE.MeshStandardMaterial({ color: 0x1e40af, roughness: 0.4 });
+            const buckMesh = new THREE.Mesh(buckGeo, buckMat);
+            buckMesh.position.set(-0.028, 0.040, 0.035);
+            const coilGeo = new THREE.CylinderGeometry(0.005, 0.005, 0.006, 16);
+            const coilMat = new THREE.MeshStandardMaterial({ color: 0xb45309, metalness: 0.8, roughness: 0.3 });
+            const coilMesh = new THREE.Mesh(coilGeo, coilMat);
+            coilMesh.position.set(-0.008, 0.004, 0);
+            buckMesh.add(coilMesh);
+            const potGeo = new THREE.BoxGeometry(0.006, 0.006, 0.006);
+            const potMat = new THREE.MeshStandardMaterial({ color: 0x0284c7 });
+            const potMesh = new THREE.Mesh(potGeo, potMat);
+            potMesh.position.set(0.008, 0.004, 0);
+            buckMesh.add(potMesh);
+            physicalSensorsGroup.add(buckMesh);
+
+            roverMesh.add(physicalSensorsGroup);
 
             // --- Load User's Authentic PBR 3D Rover Model ---
             const loader = new THREE.GLTFLoader();

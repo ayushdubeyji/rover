@@ -8,6 +8,8 @@
 #include <driver/gpio.h>
 #include "pin_defs.h"
 #include "rover_proto.h"
+#include "rover2wd_proto.h"
+#include "arm_link.h"
 #include "qmi8658.h"
 #include "haptics.h"
 #include "display_ui.h"
@@ -23,12 +25,58 @@ float localYaw = 0.0f;
 float filteredPitch = 0.0f;
 float filteredRoll = 0.0f;
 
-// ESP-NOW parameters
+// ESP-NOW parameters (Mecanum Rover)
 uint8_t targetRoverMac[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
 bool roverLocked = false;
 unsigned long lastAckTime = 0;
 unsigned long modeLockUntil = 0;
 uint16_t packetSeq = 0;
+
+// ESP-NOW parameters (2WD Autonomous Rover)
+uint8_t target2wdMac[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+bool r2wdLocked = false;
+unsigned long last2wdAckTime = 0;
+uint16_t r2wdPacketSeq = 0;
+unsigned long r2wdScan360Until = 0;
+uint8_t currentWifiCh = 1;
+unsigned long r2wdModeAuthoritativeUntil = 0;
+unsigned long r2wdLocalPwmUntil = 0;
+unsigned long r2wdLocalMagUntil = 0;
+bool r2wdLocalModePending = false;
+bool r2wdLocalPwmPending = false;
+unsigned long lastChanSwitchMs = 0;
+unsigned long last2wdTxTime = 0;
+unsigned long last2wdChanHop = 0;
+uint8_t r2wdHopCh = 1;
+
+struct EspNowRxMsg {
+  uint8_t mac[6];
+  uint8_t len;
+  uint8_t data[96];
+};
+static const uint8_t RX_QUEUE_CAP = 16;
+static EspNowRxMsg rxQueue[RX_QUEUE_CAP];
+static volatile uint8_t rxHead = 0, rxTail = 0;
+static portMUX_TYPE rxMux = portMUX_INITIALIZER_UNLOCKED;
+
+// ESP-NOW parameters (6-DOF Robotic Arm Bridge)
+uint8_t targetArmMac[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+bool armLocked = false;
+unsigned long lastArmAckTime = 0;
+uint16_t armPacketSeq = 0;
+int8_t armCartDzRate = 0;
+unsigned long armCartDzUntil = 0;
+
+// Stored Arm Poses: [J1 Base, J2 Shoulder, J3 Elbow, J4 WristP, J5 WristR, J6 Claw]
+static const float ARM_PRESETS[7][6] = {
+  {  0.0f,  20.0f,  35.0f,  15.0f,   0.0f, 20.0f}, // Home
+  {  0.0f,   0.0f,   0.0f,   0.0f,   0.0f, 10.0f}, // Vertical Candle
+  {  0.0f,  38.0f,  48.0f,  28.0f,   0.0f,  5.0f}, // Ready Pick
+  {  0.0f,  52.0f,  54.0f,  32.0f,   0.0f, 68.0f}, // Grasp Low
+  { 55.0f,  35.0f,  45.0f,  25.0f,  30.0f, 10.0f}, // Place Left
+  {-55.0f,  35.0f,  45.0f,  25.0f, -30.0f, 10.0f}, // Place Right
+  {  0.0f, -55.0f,  75.0f,  45.0f,   0.0f, 45.0f}  // Compact Stow
+};
 
 // Joystick calibration & active deflection parameters
 int joyCenterX = 2048;
@@ -45,10 +93,21 @@ volatile uint8_t encLastDt = 1;
 volatile uint8_t encLastSw = 1;
 volatile int8_t jogState = 0; // 0 = Neutral, +1 = Deflected CW, -1 = Deflected CCW
 volatile bool jogArmed = true;  // Strict neutral re-arm: must return to (1,1) before next click
+volatile bool isrSawClkLow = false;
+volatile bool isrSawDtLow = false;
+volatile int8_t isrFirstFall = 0; // -1=CLK first (UP), +1=DT first (DOWN)
+volatile uint8_t jogIsrLastState = 0x03;
+volatile uint32_t encClkFallHits = 0;
+volatile uint32_t encDtFallHits = 0;
 volatile uint32_t jogLastActivityUs = 0;
 volatile uint32_t jogDeflectStartUs = 0;
 volatile uint32_t jogLastRepeatUs = 0;
-volatile uint8_t activeDtPinDetected = 17;
+volatile uint8_t activeDtPinDetected = ENC_DT_PIN;
+volatile bool encDtSeenHigh = false;
+static uint8_t qdecLastPinState = 0x03;
+static uint32_t qdecLastEdgeUs = 0;
+static int8_t qdecSubStep = 0;
+static bool jogEverSawDtOnly = false;
 portMUX_TYPE encMux = portMUX_INITIALIZER_UNLOCKED;
 
 // Standard 4-state quadrature lookup table (prev<<2 | curr)
@@ -59,57 +118,233 @@ static const int8_t qdec_table[16] = {
    0,  1, -1,  0
 };
 
-void IRAM_ATTR processEncoder() {
+static inline uint8_t IRAM_ATTR readActiveDt(uint32_t gpio_in) {
+  uint8_t pin = activeDtPinDetected;
+  return (gpio_in >> pin) & 1;
+}
+
+void resolveActiveDtPin() {
+  uint8_t raw17 = digitalRead(ENC_DT_PIN);
+  uint8_t raw10 = digitalRead(ENC_DT_ALT_PIN);
+  if (telemetry.encDtPin == 1) {
+    activeDtPinDetected = ENC_DT_ALT_PIN;
+  } else if (telemetry.encDtPin == 2) {
+    activeDtPinDetected = ENC_DT_PIN;
+  } else {
+    if (raw17 == HIGH) {
+      activeDtPinDetected = ENC_DT_PIN;
+    } else if (raw10 == HIGH) {
+      activeDtPinDetected = ENC_DT_ALT_PIN;
+      Serial.println("[ENC] IO17 reads LOW (onboard 10k R6) -> Auto-selected IO10 (P1 Pin 10) for DT.");
+    } else {
+      activeDtPinDetected = ENC_DT_PIN;
+    }
+  }
+  uint8_t curClk = digitalRead(ENC_CLK_PIN) & 1;
+  uint8_t curDt = digitalRead(activeDtPinDetected) & 1;
+  portENTER_CRITICAL(&encMux);
+  encDtSeenHigh = (curDt == HIGH);
+  qdecLastPinState = (curClk << 1) | curDt;
+  qdecLastEdgeUs = 0;
+  qdecSubStep = 0;
+  jogIsrLastState = qdecLastPinState;
+  jogArmed = true;
+  jogState = 0;
+  isrSawClkLow = false;
+  isrSawDtLow = false;
+  isrFirstFall = 0;
+  jogEverSawDtOnly = false;
+  portEXIT_CRITICAL(&encMux);
+  telemetry.encRawClk = curClk;
+  telemetry.encRawDt = curDt;
+  Serial.printf("[ENC] Active DT=IO%u (IO17=%u, IO10=%u, dtHigh=%u, encMode=%u)\n",
+                activeDtPinDetected, raw17, raw10, encDtSeenHigh ? 1 : 0, telemetry.encMode);
+}
+
+static void IRAM_ATTR processEncoderLocked() {
   uint32_t gpio_in = GPIO.in;
   uint8_t clk = (gpio_in >> ENC_CLK_PIN) & 1;
-  uint8_t dt = (gpio_in >> ENC_DT_PIN) & 1; // Strictly GPIO 17 (Phase B), CLK on GPIO 16 (Phase A)
-
-  uint8_t pinState = (clk << 1) | dt;
-  static uint8_t lastPinState = 0x03;
-  if (pinState == lastPinState) return;
-
-  uint32_t nowUs = micros();
-  static uint32_t lastEdgeUs = 0;
-  if (nowUs - lastEdgeUs < 100) return; // 100us debounce preserves quadrature phase
-  lastEdgeUs = nowUs;
-
-  uint8_t prevPin = lastPinState;
-  lastPinState = pinState;
+  uint8_t dt = readActiveDt(gpio_in);
 
   encLastClk = clk;
   encLastDt = dt;
   encLastSw = (gpio_in >> ENC_SW_PIN) & 1;
-  encRawHits++;
 
+  uint8_t pinState = (clk << 1) | dt;
+  if (clk == 0 && (jogIsrLastState & 0x02)) encClkFallHits++;
+  if (dt == 0 && (jogIsrLastState & 0x01)) encDtFallHits++;
+
+  if (telemetry.encMode != 2) {
+    encRawHits++;
+    if (jogArmed) {
+      if (clk == 0) isrSawClkLow = true;
+      if (dt == 0) isrSawDtLow = true;
+      if (isrFirstFall == 0 && pinState != 0x03) {
+        if (clk == 0 && dt == 1) isrFirstFall = -1;
+        else if (dt == 0 && clk == 1) isrFirstFall = +1;
+        else if (clk == 0 && dt == 0) isrFirstFall = -1;
+      }
+    }
+    jogIsrLastState = pinState;
+    return;
+  }
+  jogIsrLastState = pinState;
+
+  if (pinState == qdecLastPinState) return;
+
+  uint32_t nowUs = micros();
+  if ((uint32_t)(nowUs - qdecLastEdgeUs) < 100UL) return;
+  qdecLastEdgeUs = nowUs;
+
+  uint8_t prevPin = qdecLastPinState;
+  qdecLastPinState = pinState;
+  encRawHits++;
   jogLastActivityUs = nowUs;
 
-  // Universal quadrature step lookup
   int8_t step = qdec_table[((prevPin & 0x03) << 2) | (pinState & 0x03)];
   if (step == 0) return;
 
-  static int8_t subStep = 0;
-  subStep += step;
+  qdecSubStep += step;
+  int8_t thresh = (telemetry.encSens == 0) ? 1 : ((telemetry.encSens == 1) ? 2 : 4);
 
-  // On detent rest positions (0x03) or accumulated 2 transitions, fire a step
-  if (pinState == 0x03 && abs(subStep) >= 1) {
-    int8_t dir = (subStep > 0) ? 1 : -1;
-    portENTER_CRITICAL_ISR(&encMux);
+  if (telemetry.encSens < 2 && pinState == 0x03 && abs(qdecSubStep) >= 1) {
+    int8_t dir = (qdecSubStep > 0) ? 1 : -1;
     encDelta += dir;
     encTotalSteps += dir;
-    portEXIT_CRITICAL_ISR(&encMux);
-    subStep = 0;
-  } else if (subStep >= 2) {
-    portENTER_CRITICAL_ISR(&encMux);
+    qdecSubStep = 0;
+  } else if (qdecSubStep >= thresh) {
     encDelta++;
     encTotalSteps++;
-    portEXIT_CRITICAL_ISR(&encMux);
-    subStep = 0;
-  } else if (subStep <= -2) {
-    portENTER_CRITICAL_ISR(&encMux);
+    qdecSubStep = 0;
+  } else if (qdecSubStep <= -thresh) {
     encDelta--;
     encTotalSteps--;
-    portEXIT_CRITICAL_ISR(&encMux);
-    subStep = 0;
+    qdecSubStep = 0;
+  }
+}
+
+void IRAM_ATTR processEncoder() {
+  portENTER_CRITICAL_SAFE(&encMux);
+  processEncoderLocked();
+  portEXIT_CRITICAL_SAFE(&encMux);
+}
+
+void pollJogEncoder(uint32_t curGpio, uint32_t nowUs) {
+  uint8_t clk = (curGpio >> ENC_CLK_PIN) & 1;
+  uint8_t dt = readActiveDt(curGpio);
+  telemetry.encRawClk = clk;
+  telemetry.encRawDt = dt;
+  if (dt == 1) encDtSeenHigh = true;
+  if (telemetry.encMode != 1) jogEverSawDtOnly = false;
+
+  bool leftActive = (clk == 0);
+  bool rightActive = (encDtSeenHigh && dt == 0);
+  bool anyActive = leftActive || rightActive;
+
+  static uint32_t neutralSinceUs = 0;
+  static uint32_t deflectStartUs = 0;
+
+  auto resolveJogDir = [&](bool sawC, bool sawD, int8_t firstFall) -> int8_t {
+    if (sawD && !sawC) {
+      if (telemetry.encMode == 1) jogEverSawDtOnly = true;
+      return +1;
+    }
+    if (sawC && !sawD) {
+      jogEverSawDtOnly = false;
+      return -1;
+    }
+    if (sawC && sawD) {
+      if (telemetry.encMode == 1 && jogEverSawDtOnly) return -1;
+      return (firstFall != 0) ? firstFall : -1;
+    }
+    return 0;
+  };
+
+  if (!anyActive) {
+    deflectStartUs = 0;
+    bool armedSnap = false, sawCSnap = false, sawDSnap = false;
+    int8_t firstFallSnap = 0;
+    portENTER_CRITICAL(&encMux);
+    armedSnap = jogArmed;
+    sawCSnap = isrSawClkLow;
+    sawDSnap = isrSawDtLow;
+    firstFallSnap = isrFirstFall;
+    if (armedSnap && (sawCSnap || sawDSnap)) {
+      isrSawClkLow = false;
+      isrSawDtLow = false;
+      isrFirstFall = 0;
+    }
+    portEXIT_CRITICAL(&encMux);
+
+    if (armedSnap && (sawCSnap || sawDSnap)) {
+      int8_t quickDir = resolveJogDir(sawCSnap, sawDSnap, firstFallSnap);
+      if (quickDir != 0) {
+        portENTER_CRITICAL(&encMux);
+        encDelta += quickDir;
+        encTotalSteps += quickDir;
+        jogState = quickDir;
+        jogArmed = false;
+        portEXIT_CRITICAL(&encMux);
+        jogDeflectStartUs = nowUs;
+        jogLastRepeatUs = nowUs;
+      }
+    }
+    if (neutralSinceUs == 0) neutralSinceUs = nowUs;
+    if ((!jogArmed || isrSawClkLow || isrSawDtLow || isrFirstFall != 0) &&
+        (nowUs - neutralSinceUs >= 20000UL)) {
+      portENTER_CRITICAL(&encMux);
+      jogArmed = true;
+      jogState = 0;
+      isrSawClkLow = false;
+      isrSawDtLow = false;
+      isrFirstFall = 0;
+      portEXIT_CRITICAL(&encMux);
+    }
+    return;
+  }
+
+  neutralSinceUs = 0;
+
+  if (jogArmed) {
+    if (deflectStartUs == 0) {
+      deflectStartUs = nowUs;
+      return;
+    }
+    if (nowUs - deflectStartUs >= 16000UL) {
+      bool sawCSnap = false, sawDSnap = false;
+      int8_t firstFallSnap = 0;
+      portENTER_CRITICAL(&encMux);
+      sawCSnap = isrSawClkLow || leftActive;
+      sawDSnap = isrSawDtLow || rightActive;
+      firstFallSnap = isrFirstFall;
+      portEXIT_CRITICAL(&encMux);
+      int8_t fireDir = resolveJogDir(sawCSnap, sawDSnap, firstFallSnap);
+      if (fireDir != 0) {
+        portENTER_CRITICAL(&encMux);
+        encDelta += fireDir;
+        encTotalSteps += fireDir;
+        jogState = fireDir;
+        jogArmed = false;
+        isrSawClkLow = false;
+        isrSawDtLow = false;
+        isrFirstFall = 0;
+        portEXIT_CRITICAL(&encMux);
+        jogDeflectStartUs = nowUs;
+        jogLastRepeatUs = nowUs;
+        deflectStartUs = 0;
+      }
+    }
+  } else if (jogState != 0 && telemetry.encRepeat != 0) {
+    if (anyActive && (nowUs - jogDeflectStartUs >= 380000UL)) {
+      uint32_t repUs = (telemetry.encRepeat == 2) ? 80000UL : (telemetry.encRepeat == 3 ? 220000UL : 140000UL);
+      if (nowUs - jogLastRepeatUs >= repUs) {
+        jogLastRepeatUs = nowUs;
+        portENTER_CRITICAL(&encMux);
+        encDelta += jogState;
+        encTotalSteps += jogState;
+        portEXIT_CRITICAL(&encMux);
+      }
+    }
   }
 }
 
@@ -121,96 +356,269 @@ void IRAM_ATTR onDtISR() {
   processEncoder();
 }
 
-// ---------------- ESP-NOW Callbacks ----------------
+// ---------------- ESP-NOW Callbacks & Loop-Context RX Consumer ----------------
+void setWifiChannelSafe(uint8_t ch, unsigned long now) {
+  if (ch < 1 || ch > 14) return;
+  if (currentWifiCh != ch) {
+    if (esp_wifi_set_channel(ch, WIFI_SECOND_CHAN_NONE) != ESP_OK) {
+      esp_wifi_set_promiscuous(true);
+      esp_wifi_set_channel(ch, WIFI_SECOND_CHAN_NONE);
+      esp_wifi_set_promiscuous(false);
+    }
+    currentWifiCh = ch;
+    lastChanSwitchMs = now;
+  }
+  if (!telemetry.r2wdLinked) telemetry.r2wdWifiCh = currentWifiCh;
+}
+
+static bool ensureEspNowPeer(const uint8_t* mac, uint8_t* targetMac, bool& locked, const char* lockMsg) {
+  if (!locked) {
+    memcpy(targetMac, mac, 6);
+    locked = true;
+    if (esp_now_is_peer_exist(targetMac)) esp_now_del_peer(targetMac);
+    esp_now_peer_info_t peer = {};
+    memcpy(peer.peer_addr, targetMac, 6);
+    peer.channel = 0;
+    peer.ifidx = WIFI_IF_STA;
+    peer.encrypt = false;
+    esp_now_add_peer(&peer);
+    if (lockMsg) Serial.println(lockMsg);
+    return true;
+  }
+  return (memcmp(mac, targetMac, 6) == 0);
+}
+
 #if ESP_ARDUINO_VERSION_MAJOR >= 3
 void onEspNowRecv(const esp_now_recv_info_t* info, const uint8_t* data, int len) {
-  const uint8_t* mac = info->src_addr;
+  const uint8_t* mac = info ? info->src_addr : nullptr;
 #else
 void onEspNowRecv(const uint8_t* mac, const uint8_t* data, int len) {
 #endif
-  if (len == sizeof(TelemPkt) && data[0] == PKT_MAGIC && data[1] == PKT_TELEM) {
-    if (!roverLocked) {
-      memcpy(targetRoverMac, mac, 6);
-      roverLocked = true;
-      if (esp_now_is_peer_exist(targetRoverMac)) esp_now_del_peer(targetRoverMac);
-      esp_now_peer_info_t peer = {};
-      memcpy(peer.peer_addr, targetRoverMac, 6);
-      peer.channel = 0;
-      peer.encrypt = false;
-      esp_now_add_peer(&peer);
-      Serial.println("[REMOTE] Locked to Rover ESP-NOW MAC from Telemetry!");
-    } else if (memcmp(mac, targetRoverMac, 6) != 0) {
-      return;
+  if (!mac || !data || len <= 0 || len > (int)sizeof(rxQueue[0].data)) return;
+  if (data[0] != R2WD_ESPNOW_MAGIC && data[0] != ARM_PKT_MAGIC && data[0] != PKT_MAGIC) return;
+
+  portENTER_CRITICAL_SAFE(&rxMux);
+  uint8_t next = (uint8_t)((rxHead + 1u) % RX_QUEUE_CAP);
+  if (next == rxTail) {
+    rxTail = (uint8_t)((rxTail + 1u) % RX_QUEUE_CAP);
+  }
+  memcpy(rxQueue[rxHead].mac, mac, 6);
+  rxQueue[rxHead].len = (uint8_t)len;
+  memcpy(rxQueue[rxHead].data, data, (size_t)len);
+  rxHead = next;
+  portEXIT_CRITICAL_SAFE(&rxMux);
+}
+
+void processEspNowRxQueue(unsigned long now) {
+  EspNowRxMsg msg;
+  while (true) {
+    bool hasMsg = false;
+    portENTER_CRITICAL(&rxMux);
+    if (rxTail != rxHead) {
+      msg = rxQueue[rxTail];
+      rxTail = (uint8_t)((rxTail + 1u) % RX_QUEUE_CAP);
+      hasMsg = true;
     }
-    const TelemPkt* t = (const TelemPkt*)data;
-    float qMagSq = (float)t->q[0]*t->q[0] + (float)t->q[1]*t->q[1] + (float)t->q[2]*t->q[2] + (float)t->q[3]*t->q[3];
-    if (qMagSq > 50000000.0f) {
-      telemetry.q.w = t->q[0] / 16384.0f;
-      telemetry.q.x = t->q[1] / 16384.0f;
-      telemetry.q.y = t->q[2] / 16384.0f;
-      telemetry.q.z = t->q[3] / 16384.0f;
-      float q0 = telemetry.q.w, q1 = telemetry.q.x, q2 = telemetry.q.y, q3 = telemetry.q.z;
-      float sinp = 2.0f * (q0 * q2 - q3 * q1);
-      telemetry.imuRollDeg = atan2f(2.0f * (q0 * q1 + q2 * q3), 1.0f - 2.0f * (q1 * q1 + q2 * q2)) * RAD_TO_DEG;
-      telemetry.imuPitchDeg = (fabsf(sinp) >= 1.0f) ? copysignf(90.0f, sinp) : asinf(sinp) * RAD_TO_DEG;
-      float y = atan2f(2.0f * (q0 * q3 + q1 * q2), 1.0f - 2.0f * (q2 * q2 + q3 * q3)) * RAD_TO_DEG;
-      telemetry.imuYawDeg = fmodf(y + 3600.0f, 360.0f);
-      telemetry.roverHeading = (int16_t)lroundf(telemetry.imuYawDeg);
+    portEXIT_CRITICAL(&rxMux);
+    if (!hasMsg) break;
+
+    const uint8_t* mac = msg.mac;
+    const uint8_t* data = msg.data;
+    const int len = (int)msg.len;
+
+    // 2WD Autonomous Rover Telemetry Frame (32 bytes, CRC16 validated)
+    if (len == (int)sizeof(RoverToS3Telemetry) && data[0] == R2WD_ESPNOW_MAGIC && data[1] == R2WD_PKT_ROVER_TELEM) {
+      const RoverToS3Telemetry* rt = (const RoverToS3Telemetry*)data;
+      if (rover2wd_crc16(data, sizeof(RoverToS3Telemetry) - sizeof(uint16_t)) != rt->crc16) continue;
+      if (!ensureEspNowPeer(mac, target2wdMac, r2wdLocked, "[REMOTE] Locked to 2WD Rover ESP-NOW MAC!")) continue;
+
+      telemetry.r2wdXmm = rt->x_mm;
+      telemetry.r2wdYmm = rt->y_mm;
+      telemetry.r2wdYawCdeg = rt->yaw_cdeg;
+      telemetry.r2wdReportedMode = rt->mode;
+
+      if (rt->wifi_channel >= 1 && rt->wifi_channel <= 14) {
+        telemetry.r2wdWifiCh = rt->wifi_channel;
+        if (currentWifiCh != rt->wifi_channel) {
+          setWifiChannelSafe(rt->wifi_channel, now);
+        }
+      }
+      r2wdHopCh = currentWifiCh;
+      last2wdChanHop = now;
+
+      if (r2wdLocalModePending) {
+        r2wdLocalModePending = false;
+        r2wdModeAuthoritativeUntil = now + 1200;
+      }
+      if (r2wdLocalPwmPending) {
+        r2wdLocalPwmPending = false;
+        r2wdLocalPwmUntil = now + 800;
+      }
+      if (now >= r2wdModeAuthoritativeUntil) {
+        if (rt->mode == R2WD_MODE_ESTOP) {
+          telemetry.r2wdEStop = true;
+          telemetry.r2wdReturnHome = false;
+        } else {
+          telemetry.r2wdEStop = false;
+          telemetry.r2wdMode = rt->mode;
+        }
+      }
+      if (now >= r2wdLocalMagUntil) {
+        telemetry.r2wdUseMag = ((rt->status_flags & R2WD_STATUS_USE_MAG) != 0);
+      }
+
+      telemetry.r2wdStatusFlags = rt->status_flags;
+      telemetry.r2wdBatPct = rt->battery_pct;
+      telemetry.r2wdBatMv = rt->battery_mv;
+      telemetry.r2wdLinMms = rt->linear_vel_mms;
+      telemetry.r2wdAngDps10 = rt->angular_vel_dps10;
+      telemetry.r2wdMinFrontMm = rt->min_front_mm;
+      telemetry.r2wdLeftClearMm = rt->left_clear_mm;
+      telemetry.r2wdRightClearMm = rt->right_clear_mm;
+      telemetry.r2wdLinked = true;
+      telemetry.last2wdTelemMs = now;
+      last2wdAckTime = now;
+      continue;
     }
-    for (int i = 0; i < 3; i++) {
-      telemetry.gyro[i] = t->gyro[i] / 16.0f;
-      telemetry.acc[i] = t->acc[i] / 1000.0f;
+
+    // 2WD Autonomous Rover 8x8 VL53L5CX ToF Grid & Hardware Diagnostics Frame (82 bytes, CRC16 validated)
+    if (len == (int)sizeof(RoverToS3TofGrid) && data[0] == R2WD_ESPNOW_MAGIC && data[1] == R2WD_PKT_ROVER_TOF_GRID) {
+      const RoverToS3TofGrid* gt = (const RoverToS3TofGrid*)data;
+      if (rover2wd_crc16(data, sizeof(RoverToS3TofGrid) - sizeof(uint16_t)) != gt->crc16) continue;
+      if (!ensureEspNowPeer(mac, target2wdMac, r2wdLocked, "[REMOTE] Locked to 2WD Rover ESP-NOW MAC via ToF Grid!")) continue;
+
+      telemetry.r2wdGridRes = (gt->resolution == 16) ? 16 : 64;
+      telemetry.r2wdImuAddr = gt->imu_i2c_addr;
+      telemetry.r2wdMagAddr = gt->mag_i2c_addr;
+      telemetry.r2wdI2cCount = gt->i2c_dev_count & 0x3F;
+      telemetry.r2wdTofDiag = gt->i2c_dev_count & 0xC0;
+      telemetry.r2wdEncLeft = gt->enc_left_ticks_lo;
+      telemetry.r2wdEncRight = gt->enc_right_ticks_lo;
+      telemetry.r2wdPitchCdeg = gt->pitch_cdeg;
+      telemetry.r2wdRollCdeg = gt->roll_cdeg;
+      memcpy(telemetry.r2wdGrid2cm, gt->cells_2cm, 64);
+      telemetry.r2wdHasGrid = true;
+      telemetry.r2wdLinked = true;
+      telemetry.last2wdTelemMs = now;
+      last2wdAckTime = now;
+      r2wdHopCh = currentWifiCh;
+      last2wdChanHop = now;
+      continue;
     }
-    telemetry.ultraMm = t->ultraMm;
-    telemetry.tofMm[0] = t->tofMm[0]; telemetry.tofMm[1] = t->tofMm[1];
-    for (int i = 0; i < 4; i++) telemetry.wheelMmS[i] = t->wheelMmS[i];
-    telemetry.posCm[0] = t->posCm[0]; telemetry.posCm[1] = t->posCm[1];
-    telemetry.calFlags = t->calFlags; telemetry.magCoverage = t->magCoverage;
-    telemetry.autoState = (uint8_t)(t->batMv & 0xFF);
-    telemetry.hasTelem = true; telemetry.lastTelemMs = millis();
-    lastAckTime = millis();
+
+    // 2WD Autonomous Rover Auxiliary Rear & Blind-Spot Sensors Frame (16 bytes, CRC16 validated)
+    if (len == (int)sizeof(RoverToS3AuxSensors) && data[0] == R2WD_ESPNOW_MAGIC && data[1] == R2WD_PKT_ROVER_AUX) {
+      const RoverToS3AuxSensors* ax = (const RoverToS3AuxSensors*)data;
+      if (rover2wd_crc16(data, sizeof(RoverToS3AuxSensors) - sizeof(uint16_t)) != ax->crc16) continue;
+      if (!ensureEspNowPeer(mac, target2wdMac, r2wdLocked, "[REMOTE] Locked to 2WD Rover ESP-NOW MAC via Aux!")) continue;
+
+      telemetry.r2wdRearMm = ax->rear_mm;
+      telemetry.r2wdSideLeftMm = ax->side_left_mm;
+      telemetry.r2wdSideRightMm = ax->side_right_mm;
+      telemetry.r2wdAuxMask = ax->sensor_mask;
+      telemetry.r2wdCliffMask = ax->cliff_mask;
+      telemetry.r2wdLinked = true;
+      telemetry.last2wdTelemMs = now;
+      last2wdAckTime = now;
+      r2wdHopCh = currentWifiCh;
+      last2wdChanHop = now;
+      continue;
+    }
+
+    // 6-DOF Robotic Arm Telemetry Frame
+    if (len == sizeof(ArmTelemPkt) && data[0] == ARM_PKT_MAGIC) {
+      if (!ensureEspNowPeer(mac, targetArmMac, armLocked, "[REMOTE] Locked to 6-DOF Robotic Arm ESP-NOW MAC!")) continue;
+
+      const ArmTelemPkt* at = (const ArmTelemPkt*)data;
+      telemetry.armLinked = true;
+      telemetry.lastArmTelemMs = now;
+      lastArmAckTime = now;
+      telemetry.armState = at->state;
+      telemetry.armGripStalled = (at->grip_stalled != 0);
+      telemetry.armFlags = at->flags;
+      for (int i = 0; i < 6; i++) {
+        float telemDeg = at->current_cdeg[i] / 100.0f;
+        telemetry.armJointsDeg[i] = telemetry.armJointsDeg[i] * 0.70f + telemDeg * 0.30f;
+        telemetry.armPwmUs[i] = at->pwm_us[i];
+      }
+      for (int i = 0; i < 3; i++) telemetry.armGravityFfUs[i] = at->gravity_ff_us[i];
+
+      ArmNode3D p0, p1, p2, p3, p4, p5, cL, cR;
+      ArmRenderer::computeFK(telemetry.armJointsDeg, p0, p1, p2, p3, p4, p5, cL, cR);
+      telemetry.armTcpMm[0] = p5.x;
+      telemetry.armTcpMm[1] = p5.y;
+      telemetry.armTcpMm[2] = p5.z;
+
+      static bool prevArmStall = false;
+      if (telemetry.armGripStalled && !prevArmStall && telemetry.hapticsOn) {
+        haptics.play(FX_REACH_BOUNDARY);
+      }
+      prevArmStall = telemetry.armGripStalled;
+      continue;
+    }
+
+    if (len == sizeof(TelemPkt) && data[0] == PKT_MAGIC && data[1] == PKT_TELEM) {
+      if (!ensureEspNowPeer(mac, targetRoverMac, roverLocked, "[REMOTE] Locked to Rover ESP-NOW MAC from Telemetry!")) continue;
+
+      const TelemPkt* t = (const TelemPkt*)data;
+      float qMagSq = (float)t->q[0]*t->q[0] + (float)t->q[1]*t->q[1] + (float)t->q[2]*t->q[2] + (float)t->q[3]*t->q[3];
+      if (qMagSq > 50000000.0f) {
+        telemetry.q.w = t->q[0] / 16384.0f;
+        telemetry.q.x = t->q[1] / 16384.0f;
+        telemetry.q.y = t->q[2] / 16384.0f;
+        telemetry.q.z = t->q[3] / 16384.0f;
+        float q0 = telemetry.q.w, q1 = telemetry.q.x, q2 = telemetry.q.y, q3 = telemetry.q.z;
+        float sinp = 2.0f * (q0 * q2 - q3 * q1);
+        telemetry.imuRollDeg = atan2f(2.0f * (q0 * q1 + q2 * q3), 1.0f - 2.0f * (q1 * q1 + q2 * q2)) * RAD_TO_DEG;
+        telemetry.imuPitchDeg = (fabsf(sinp) >= 1.0f) ? copysignf(90.0f, sinp) : asinf(sinp) * RAD_TO_DEG;
+        float y = atan2f(2.0f * (q0 * q3 + q1 * q2), 1.0f - 2.0f * (q2 * q2 + q3 * q3)) * RAD_TO_DEG;
+        telemetry.imuYawDeg = fmodf(y + 3600.0f, 360.0f);
+        telemetry.roverHeading = (int16_t)lroundf(telemetry.imuYawDeg);
+      }
+      for (int i = 0; i < 3; i++) {
+        telemetry.gyro[i] = t->gyro[i] / 16.0f;
+        telemetry.acc[i] = t->acc[i] / 1000.0f;
+      }
+      telemetry.ultraMm = t->ultraMm;
+      telemetry.tofMm[0] = t->tofMm[0]; telemetry.tofMm[1] = t->tofMm[1];
+      for (int i = 0; i < 4; i++) telemetry.wheelMmS[i] = t->wheelMmS[i];
+      telemetry.posCm[0] = t->posCm[0]; telemetry.posCm[1] = t->posCm[1];
+      telemetry.calFlags = t->calFlags; telemetry.magCoverage = t->magCoverage;
+      telemetry.autoState = (uint8_t)(t->batMv & 0xFF);
+      telemetry.hasTelem = true; telemetry.lastTelemMs = now;
+      lastAckTime = now;
+      telemetry.linked = true;
+      continue;
+    }
+
+    if (len != sizeof(RoverPkt)) continue;
+    const RoverPkt* p = (const RoverPkt*)data;
+    if (p->magic != PKT_MAGIC || p->type != PKT_ACK) continue;
+
+    ensureEspNowPeer(mac, targetRoverMac, roverLocked, nullptr);
+    lastAckTime = now;
     telemetry.linked = true;
-    return;
-  }
-  if (len != sizeof(RoverPkt)) return;
-  const RoverPkt* p = (const RoverPkt*)data;
-  if (p->magic != PKT_MAGIC || p->type != PKT_ACK) return;
-
-  if (!roverLocked) {
-    memcpy(targetRoverMac, mac, 6);
-    roverLocked = true;
-    // Add specific unicast peer
-    if (esp_now_is_peer_exist(targetRoverMac)) esp_now_del_peer(targetRoverMac);
-    esp_now_peer_info_t peer = {};
-    memcpy(peer.peer_addr, targetRoverMac, 6);
-    peer.channel = 0;
-    peer.encrypt = false;
-    esp_now_add_peer(&peer);
-  }
-
-  lastAckTime = millis();
-  telemetry.linked = true;
-  if (millis() >= modeLockUntil) {
-    telemetry.roverMode = p->mode;
-    telemetry.semiAuto = (p->mode == MODE_AUTO);
-  }
-  telemetry.roverSpeed = p->speed;
-  telemetry.autoState = (uint8_t)p->x;
-
-  // Haptics: Buzz ONLY when rover reports impact, edge-triggered, cooldown >= 1.5s
-  static bool prevImpactFlag = false;
-  static unsigned long lastImpactBuzzMs = 0;
-  bool currentImpactFlag = ((p->flags & FLAG_IMPACT) != 0);
-  if (currentImpactFlag && !prevImpactFlag && (millis() - lastImpactBuzzMs >= 1500)) {
-    lastImpactBuzzMs = millis();
-    if (telemetry.hapticsOn) {
-      haptics.play(FX_ALERT);
+    if (now >= modeLockUntil) {
+      telemetry.roverMode = p->mode;
+      telemetry.semiAuto = (p->mode == MODE_AUTO);
     }
-  }
-  prevImpactFlag = currentImpactFlag;
+    telemetry.roverSpeed = p->speed;
+    telemetry.autoState = (uint8_t)p->x;
 
-  if (telemetry.calFlags & CAL_MAG_OK) {
-    telemetry.roverHeading = (int16_t)(((p->arg % 360) + 360) % 360);
+    static bool prevImpactFlag = false;
+    static unsigned long lastImpactBuzzMs = 0;
+    bool currentImpactFlag = ((p->flags & FLAG_IMPACT) != 0);
+    if (currentImpactFlag && !prevImpactFlag && (now - lastImpactBuzzMs >= 1500)) {
+      lastImpactBuzzMs = now;
+      if (telemetry.hapticsOn) {
+        haptics.play(FX_ALERT);
+      }
+    }
+    prevImpactFlag = currentImpactFlag;
+
+    if (telemetry.calFlags & CAL_MAG_OK) {
+      telemetry.roverHeading = (int16_t)(((p->arg % 360) + 360) % 360);
+    }
   }
 }
 
@@ -237,6 +645,114 @@ void sendPacket(uint8_t type, int8_t x, int8_t y, int8_t z, int16_t arg, uint8_t
   } else {
     esp_now_send(bcastMac, (uint8_t*)&pkt, sizeof(pkt));
     if (roverLocked) esp_now_send(targetRoverMac, (uint8_t*)&pkt, sizeof(pkt));
+  }
+}
+
+uint8_t r2wdEffMode(int16_t thrPm, int16_t strPm) {
+  if (telemetry.r2wdEStop) return R2WD_MODE_ESTOP;
+  const bool isAutoMode = (telemetry.r2wdMode == R2WD_MODE_SCURVE ||
+                           telemetry.r2wdMode == R2WD_MODE_ROS2_NAV ||
+                           telemetry.r2wdMode == R2WD_MODE_TABLE);
+  if (isAutoMode && !ui.inMenu && !telemetry.isBrake &&
+      (abs(thrPm) > 180 || abs(strPm) > 180)) {
+    return R2WD_MODE_MANUAL;
+  }
+  return telemetry.r2wdMode;
+}
+
+void send2wdPacket(int16_t thrPm, int16_t strPm, uint8_t s3Flags) {
+  unsigned long now = millis();
+  S3ToRoverCmd pkt = {};
+  pkt.magic = R2WD_ESPNOW_MAGIC;
+  pkt.pkt_type = R2WD_PKT_S3_CMD;
+  pkt.seq = ++r2wdPacketSeq;
+  pkt.mode = r2wdEffMode(thrPm, strPm);
+  pkt.flags = s3Flags;
+  pkt.throttle_permille = telemetry.r2wdEStop ? 0 : constrain(thrPm, (int16_t)-1000, (int16_t)1000);
+  pkt.steer_permille = telemetry.r2wdEStop ? 0 : constrain(strPm, (int16_t)-1000, (int16_t)1000);
+  pkt.max_pwm_pct = (now < r2wdLocalPwmUntil)
+                        ? constrain(telemetry.r2wdMaxPwmPct, (uint8_t)15, (uint8_t)95)
+                        : 0u;
+  pkt.wifi_channel_hint = currentWifiCh;
+  pkt.air_pitch_cdeg = (thrPm != 0 || strPm != 0)
+                           ? (int16_t)constrain(lroundf(telemetry.ctrlPitchDeg * 100.0f), -9000L, 9000L)
+                           : 0;
+  pkt.air_roll_cdeg = (thrPm != 0 || strPm != 0)
+                          ? (int16_t)constrain(lroundf(telemetry.ctrlRollDeg * 100.0f), -9000L, 9000L)
+                          : 0;
+  pkt.reserved = telemetry.r2wdRearGuard ? 0u : R2WD_S3_RESV_REAR_GUARD_OFF;
+  pkt.crc16 = rover2wd_crc16((const uint8_t*)&pkt, sizeof(S3ToRoverCmd) - sizeof(uint16_t));
+
+  last2wdTxTime = now;
+  static const uint8_t bcastMac[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+  if (r2wdLocked && telemetry.r2wdLinked) {
+    esp_now_send(target2wdMac, (const uint8_t*)&pkt, sizeof(pkt));
+  } else {
+    esp_now_send(bcastMac, (const uint8_t*)&pkt, sizeof(pkt));
+    if (r2wdLocked) esp_now_send(target2wdMac, (const uint8_t*)&pkt, sizeof(pkt));
+  }
+}
+
+void sendArmCartPacket(int8_t dx, int8_t dy, int8_t dz, int8_t dpitch, int8_t droll, uint8_t gripPct, uint8_t flags) {
+  ArmCartCmdPkt pkt = {};
+  pkt.magic = ARM_PKT_MAGIC;
+  pkt.dx_mm_s = dx;
+  pkt.dy_mm_s = dy;
+  pkt.dz_mm_s = dz;
+  pkt.dpitch_deg_s = dpitch;
+  pkt.droll_deg_s = droll;
+  pkt.grip_pct = gripPct;
+  pkt.flags = flags;
+  pkt.seq = ++armPacketSeq;
+  static const uint8_t bcastMac[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+  if (armLocked && telemetry.armLinked) {
+    esp_now_send(targetArmMac, (const uint8_t*)&pkt, sizeof(pkt));
+  } else {
+    esp_now_send(bcastMac, (const uint8_t*)&pkt, sizeof(pkt));
+    if (armLocked) esp_now_send(targetArmMac, (const uint8_t*)&pkt, sizeof(pkt));
+  }
+}
+
+void sendArmJointPacket(const float targetDeg[6], uint16_t moveTimeMs, uint8_t flags) {
+  ArmJointCmdPkt pkt = {};
+  pkt.magic = ARM_PKT_MAGIC;
+  for (int i = 0; i < 6; i++) {
+    pkt.target_cdeg[i] = (int16_t)lroundf(constrain(targetDeg[i], -90.0f, 90.0f) * 100.0f);
+  }
+  pkt.move_time_ms = moveTimeMs;
+  pkt.flags = flags;
+  pkt.seq = ++armPacketSeq;
+  static const uint8_t bcastMac[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+  if (armLocked && telemetry.armLinked) {
+    esp_now_send(targetArmMac, (const uint8_t*)&pkt, sizeof(pkt));
+  } else {
+    esp_now_send(bcastMac, (const uint8_t*)&pkt, sizeof(pkt));
+    if (armLocked) esp_now_send(targetArmMac, (const uint8_t*)&pkt, sizeof(pkt));
+  }
+}
+
+void sendArmConfigPacket() {
+  ArmConfigPkt cfg = {};
+  cfg.magic = ARM_PKT_MAGIC;
+  static const uint16_t defMin[6] = {550, 550, 550, 600, 600, 1320};
+  static const uint16_t defMax[6] = {2450, 2450, 2450, 2400, 2400, 1680};
+  for (int i = 0; i < 6; i++) {
+    cfg.trim_us[i] = telemetry.armTrimUs[i];
+    cfg.pwm_min_us[i] = defMin[i];
+    cfg.pwm_max_us[i] = defMax[i];
+  }
+  cfg.invert_mask = 0;
+  cfg.claw_mode = telemetry.armClawMode;
+  cfg.claw_stroke_ms = telemetry.armClawStrokeMs;
+  cfg.claw_jog_cmd = telemetry.armClawJogCmd;
+  telemetry.armClawJogCmd = 0;
+
+  static const uint8_t bcastMac[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+  if (armLocked && telemetry.armLinked) {
+    esp_now_send(targetArmMac, (const uint8_t*)&cfg, sizeof(cfg));
+  } else {
+    esp_now_send(bcastMac, (const uint8_t*)&cfg, sizeof(cfg));
+    if (armLocked) esp_now_send(targetArmMac, (const uint8_t*)&cfg, sizeof(cfg));
   }
 }
 
@@ -280,11 +796,25 @@ float applyExpo(float val, float expo) {
 
 // ---------------- Settings Persistence (NVS Preferences) ----------------
 void loadPreferences() {
+  bool firstR2wdInit = false;
+  bool firstJogMigr = false;
+  bool firstR2wdV2Migr = false;
+  bool firstR2wdV3Migr = false;
+  bool firstR2wdV4Migr = false;
   if (prefs.begin("s3remote", true)) {
+    firstR2wdInit = !prefs.getBool("r2init", false);
+    firstJogMigr = !prefs.getBool("r2jog", false);
+    firstR2wdV2Migr = !prefs.getBool("r2v2", false);
+    firstR2wdV3Migr = !prefs.getBool("r2v3", false);
+    firstR2wdV4Migr = !prefs.getBool("r2v4", false);
+    telemetry.devMode = firstR2wdInit ? DEV_ROVER2WD : prefs.getUChar("dmode", DEV_ROVER2WD);
+    if (telemetry.devMode >= DEV_COUNT) telemetry.devMode = DEV_ROVER2WD;
     telemetry.speedLimit = prefs.getUChar("spd", 50);
     telemetry.autoSpeed = prefs.getUChar("aspd", 50);
     if (telemetry.autoSpeed < 5 || telemetry.autoSpeed > 100) telemetry.autoSpeed = 50;
     telemetry.roverMode = prefs.getUChar("rmode", MODE_TANK);
+    telemetry.ctrlSource = prefs.getUChar("csrc", CTRL_JOYSTICK);
+    if (telemetry.ctrlSource > CTRL_AIR_REMOTE) telemetry.ctrlSource = CTRL_JOYSTICK;
     telemetry.deadzonePct = prefs.getUChar("dead", 6);
     telemetry.expoPct = prefs.getUChar("expo", 45);
     telemetry.airAxis = prefs.getUChar("aax", 0);
@@ -294,26 +824,75 @@ void loadPreferences() {
     telemetry.gyroSmoothing = prefs.getUChar("gyros", 4);
     telemetry.brightness = prefs.getUChar("brt", 80);
     telemetry.hapticsOn = prefs.getBool("hapt", true);
-    telemetry.hapticStrength = prefs.getUChar("hstr", 100);
-    if (telemetry.hapticStrength < 80) telemetry.hapticStrength = 100; // Bump legacy 60% default for small motor
-    telemetry.encMode = prefs.getUChar("emode", 2);
+    telemetry.hapticStrength = constrain((int)prefs.getUChar("hstr", 70), 0, 100);
+    telemetry.encMode = firstJogMigr ? 0 : prefs.getUChar("emode", 0);
     telemetry.encRepeat = prefs.getUChar("erep", 1);
-    telemetry.encDtPin = prefs.getUChar("epin", 0);
+    telemetry.encDtPin = firstJogMigr ? 0 : prefs.getUChar("epin", 0);
     telemetry.encSens = prefs.getUChar("esens", 0);
     telemetry.crashProtect = prefs.getBool("cprot", true);
     telemetry.semiAuto = prefs.getBool("sauto", false);
     if (telemetry.semiAuto) telemetry.roverMode = MODE_AUTO;
+    for (int i = 0; i < 6; i++) {
+      char k[8];
+      snprintf(k, sizeof(k), "atrm%d", i);
+      telemetry.armTrimUs[i] = prefs.getShort(k, 0);
+    }
+    telemetry.armClawMode = prefs.getUChar("acmod", 1);
+    telemetry.armClawStrokeMs = prefs.getUShort("acstr", 480);
+    telemetry.r2wdMode = firstR2wdV2Migr ? R2WD_MODE_MANUAL : prefs.getUChar("r2mod", R2WD_MODE_MANUAL);
+    if (telemetry.r2wdMode > R2WD_MODE_ROS2_NAV && telemetry.r2wdMode != R2WD_MODE_TABLE) telemetry.r2wdMode = R2WD_MODE_MANUAL;
+    uint8_t loadedPwm = prefs.getUChar("r2pwm", 85);
+    if (firstR2wdV4Migr && loadedPwm <= 72) loadedPwm = 85;
+    telemetry.r2wdMaxPwmPct = constrain(loadedPwm, (uint8_t)15, (uint8_t)95);
+    telemetry.r2wdUseMag = firstR2wdV3Migr ? false : prefs.getBool("r2mag", false);
+    telemetry.r2wdInvLeft = firstR2wdV2Migr ? true : prefs.getBool("r2invl", true);
+    telemetry.r2wdInvRight = firstR2wdV2Migr ? false : prefs.getBool("r2invr", false);
+    telemetry.r2wdRearGuard = prefs.getBool("r2rg", true);
     prefs.end();
   }
+  if ((firstR2wdInit || firstJogMigr || firstR2wdV2Migr || firstR2wdV3Migr || firstR2wdV4Migr) && prefs.begin("s3remote", false)) {
+    if (firstR2wdInit) {
+      prefs.putBool("r2init", true);
+      prefs.putUChar("dmode", DEV_ROVER2WD);
+    }
+    if (firstJogMigr) {
+      prefs.putBool("r2jog", true);
+      prefs.putUChar("emode", 0);
+      prefs.putUChar("epin", 0);
+    }
+    if (firstR2wdV2Migr) {
+      prefs.putBool("r2v2", true);
+      prefs.putUChar("r2mod", R2WD_MODE_MANUAL);
+      prefs.putBool("r2invl", true);
+      prefs.putBool("r2invr", false);
+    }
+    if (firstR2wdV3Migr) {
+      prefs.putBool("r2v3", true);
+      prefs.putBool("r2mag", false);
+    }
+    if (firstR2wdV4Migr) {
+      prefs.putBool("r2v4", true);
+      prefs.putUChar("r2pwm", telemetry.r2wdMaxPwmPct);
+    }
+    prefs.end();
+  }
+  ui.setDeviceMode(telemetry.devMode);
   haptics.enabled = telemetry.hapticsOn;
   haptics.strength = telemetry.hapticStrength;
 }
 
 void savePreferences() {
   if (prefs.begin("s3remote", false)) {
+    prefs.putBool("r2init", true);
+    prefs.putBool("r2jog", true);
+    prefs.putBool("r2v2", true);
+    prefs.putBool("r2v3", true);
+    prefs.putBool("r2v4", true);
+    prefs.putUChar("dmode", telemetry.devMode);
     prefs.putUChar("spd", telemetry.speedLimit);
     prefs.putUChar("aspd", telemetry.autoSpeed);
     prefs.putUChar("rmode", telemetry.roverMode);
+    prefs.putUChar("csrc", telemetry.ctrlSource);
     prefs.putUChar("dead", telemetry.deadzonePct);
     prefs.putUChar("expo", telemetry.expoPct);
     prefs.putUChar("aax", telemetry.airAxis);
@@ -330,6 +909,19 @@ void savePreferences() {
     prefs.putUChar("esens", telemetry.encSens);
     prefs.putBool("cprot", telemetry.crashProtect);
     prefs.putBool("sauto", telemetry.semiAuto);
+    for (int i = 0; i < 6; i++) {
+      char k[8];
+      snprintf(k, sizeof(k), "atrm%d", i);
+      prefs.putShort(k, telemetry.armTrimUs[i]);
+    }
+    prefs.putUChar("acmod", telemetry.armClawMode);
+    prefs.putUShort("acstr", telemetry.armClawStrokeMs);
+    prefs.putUChar("r2mod", telemetry.r2wdMode);
+    prefs.putUChar("r2pwm", telemetry.r2wdMaxPwmPct);
+    prefs.putBool("r2mag", telemetry.r2wdUseMag);
+    prefs.putBool("r2invl", telemetry.r2wdInvLeft);
+    prefs.putBool("r2invr", telemetry.r2wdInvRight);
+    prefs.putBool("r2rg", telemetry.r2wdRearGuard);
     prefs.end();
     Serial.println("[REMOTE] Settings saved to NVS Preferences.");
   }
@@ -338,6 +930,64 @@ void savePreferences() {
 // ---------------- Menu Action Handler ----------------
 void handleMenuAction(int act) {
   switch (act) {
+    case ACT_DEV_TARGET:
+      if (telemetry.devMode == DEV_ROVER2WD && !telemetry.r2wdLinked) {
+        r2wdHopCh = 1;
+        last2wdChanHop = millis();
+        setWifiChannelSafe(1, millis());
+      }
+      haptics.play(FX_MODE_SWITCH);
+      savePreferences();
+      Serial.printf("[REMOTE] Target Device Mode: %s\n",
+                    telemetry.devMode == DEV_ARM ? "ARM 6-DOF" : (telemetry.devMode == DEV_ROVER2WD ? "2WD ROVER" : "ROVER MECANUM"));
+      break;
+    case ACT_ARM_CTRL_MODE:
+    case ACT_ARM_SEL_JOINT:
+      haptics.play(FX_CLICK);
+      break;
+    case ACT_ARM_PRESET: {
+      uint8_t pIdx = telemetry.armPresetIdx % 7;
+      for (int i = 0; i < 6; i++) telemetry.armTargetDeg[i] = ARM_PRESETS[pIdx][i];
+      sendArmJointPacket(telemetry.armTargetDeg, 45, ARM_FLAG_ENABLE_POWER | ARM_FLAG_GRAVITY_COMP | ARM_FLAG_WRIST_STAB | ARM_FLAG_GRIP_COMPLY);
+      haptics.play(FX_SUCCESS);
+      Serial.printf("[ARM] Executed Preset %d\n", pIdx);
+      break;
+    }
+    case ACT_ARM_CAL_ANGLE: {
+      static const float calAngles[5] = {-90.0f, -45.0f, 0.0f, 45.0f, 90.0f};
+      uint8_t aj = telemetry.armActiveJoint % 6;
+      float deg = calAngles[telemetry.armCalRefIdx % 5];
+      if (aj == 5) {
+        static const float clawCalAngles[5] = {0.0f, 20.0f, 40.0f, 60.0f, 80.0f};
+        deg = clawCalAngles[telemetry.armCalRefIdx % 5];
+      } else if (aj == 1 || aj == 3) {
+        deg = constrain(deg, -85.0f, 85.0f);
+      }
+      telemetry.armTargetDeg[aj] = deg;
+      telemetry.armJointsDeg[aj] = deg;
+      sendArmJointPacket(telemetry.armTargetDeg, 60, ARM_FLAG_ENABLE_POWER | ARM_FLAG_GRAVITY_COMP | ARM_FLAG_WRIST_STAB | ARM_FLAG_GRIP_COMPLY);
+      haptics.play(FX_CLICK);
+      Serial.printf("[ARM-CAL] Snapped J%d to Calibration Ref Angle %.1f deg\n", aj + 1, deg);
+      break;
+    }
+    case ACT_ARM_TRIM_US:
+    case ACT_ARM_CLAW_MODE:
+    case ACT_ARM_CLAW_STROKE:
+    case ACT_ARM_CLAW_JOG: {
+      if (act == ACT_ARM_CLAW_JOG && telemetry.armClawJogCmd == 2) {
+        telemetry.armTargetDeg[5] = 0.0f;
+        telemetry.armJointsDeg[5] = 0.0f;
+      }
+      sendArmConfigPacket();
+      savePreferences();
+      haptics.play(FX_CLICK);
+      Serial.printf("[ARM-CAL] Sent ArmConfigPkt (J%d trim=%+dus, ClawMode=%d, Stroke=%dms)\n",
+                    (telemetry.armActiveJoint % 6) + 1,
+                    telemetry.armTrimUs[telemetry.armActiveJoint % 6],
+                    telemetry.armClawMode,
+                    telemetry.armClawStrokeMs);
+      break;
+    }
     case ACT_MODE:
     case ACT_SEMI_AUTO:
       modeLockUntil = millis() + 800;
@@ -366,28 +1016,72 @@ void handleMenuAction(int act) {
     case ACT_HAPTICS:
       haptics.enabled = telemetry.hapticsOn;
       if (haptics.enabled) haptics.play(FX_CLICK);
+      else haptics.stop();
       break;
     case ACT_HAPTIC_STR:
       haptics.strength = telemetry.hapticStrength;
-      haptics.play(FX_CLICK);
+      if (haptics.strength > 0) haptics.play(FX_CLICK);
+      else haptics.stop();
       break;
     case ACT_BRIGHT: ui.setBacklight(telemetry.brightness); break;
     case ACT_ENC_MODE:
-    case ACT_ENC_REPEAT:
     case ACT_ENC_PIN:
+      resolveActiveDtPin();
+      haptics.play(FX_CLICK);
+      break;
+    case ACT_ENC_REPEAT:
     case ACT_ENC_SENS:
+      resolveActiveDtPin();
       haptics.play(FX_CLICK);
       break;
     case ACT_CAL_JOY: calibrateJoystick(); haptics.play(FX_DOUBLE_CLICK); break;
     case ACT_CAL_AIR: qmi.calibrateZero(); localYaw = 0.0f; filteredPitch = 0.0f; filteredRoll = 0.0f; haptics.play(FX_DOUBLE_CLICK); break;
     case ACT_CAL_LEVEL: sendPacket(PKT_CALIB, 0, 0, 0, CAL_LEVEL, 0); break;
     case ACT_ZERO_YAW: localYaw = 0.0f; sendPacket(PKT_HEADING_RESET, 0, 0, 0, 0, 0); break;
+    case ACT_R2WD_MODE:
+      r2wdModeAuthoritativeUntil = millis() + 1200;
+      if (!telemetry.r2wdLinked) r2wdLocalModePending = true;
+      haptics.play(FX_CLICK);
+      savePreferences();
+      break;
+    case ACT_R2WD_MAX_PWM:
+      r2wdLocalPwmUntil = millis() + 800;
+      if (!telemetry.r2wdLinked) r2wdLocalPwmPending = true;
+      haptics.play(FX_CLICK);
+      savePreferences();
+      break;
+    case ACT_R2WD_RET_HOME:
+      if (telemetry.r2wdReturnHome) {
+        telemetry.r2wdEStop = false;
+        r2wdModeAuthoritativeUntil = millis() + 1200;
+      }
+      haptics.play(FX_CLICK);
+      savePreferences();
+      break;
+    case ACT_R2WD_MAG_FUSE:
+      r2wdLocalMagUntil = millis() + 1200;
+      haptics.play(FX_CLICK);
+      savePreferences();
+      break;
+    case ACT_R2WD_INV_L:
+    case ACT_R2WD_INV_R:
+    case ACT_R2WD_REAR_GUARD:
+      haptics.play(FX_CLICK);
+      savePreferences();
+      break;
+    case ACT_R2WD_TOF_VIEW:
+      haptics.play(FX_CLICK);
+      break;
+    case ACT_R2WD_SCAN360:
+      r2wdScan360Until = millis() + 350;
+      haptics.play(FX_DOUBLE_CLICK);
+      break;
     case ACT_SAVE_SETTINGS: savePreferences(); haptics.play(FX_SUCCESS); break;
     case ACT_EXIT: haptics.play(FX_DOUBLE_CLICK); break;
     default: break;
   }
   // Automatically persist any setting modification immediately to NVS Preferences
-  if (act >= ACT_MODE && act <= ACT_ENC_SENS) {
+  if (act == ACT_CTRL || (act >= ACT_MODE && act <= ACT_ENC_SENS)) {
     savePreferences();
   }
 }
@@ -419,15 +1113,26 @@ void setup() {
   gpio_set_pull_mode((gpio_num_t)ENC_SW_PIN, GPIO_PULLUP_ONLY);
   gpio_set_pull_mode((gpio_num_t)JOY_SW_PIN, GPIO_PULLUP_ONLY);
   gpio_set_pull_mode((gpio_num_t)BTN_BRAKE_PIN, GPIO_PULLUP_ONLY);
-  // Setup Encoder ISRs strictly on Header P1 Pin 4 (GPIO 16 CLK) and Pin 5 (GPIO 17 DT)
+  delay(10);
+  resolveActiveDtPin();
+  // Attach encoder ISRs to CLK (IO16) and both DT (IO17) & DT_ALT (IO10)
   attachInterrupt(digitalPinToInterrupt(ENC_CLK_PIN), onClkISR, CHANGE);
   attachInterrupt(digitalPinToInterrupt(ENC_DT_PIN), onDtISR, CHANGE);
+  attachInterrupt(digitalPinToInterrupt(ENC_DT_ALT_PIN), onDtISR, CHANGE);
 
-  // Setup Haptics
+  // Setup Haptics & play audible 2kHz startup chime
   haptics.begin(HAPTIC_PWM_PIN);
+  haptics.play(FX_STARTUP);
 
   // Setup Display
   ui.begin();
+
+  // Compute initial forward kinematics for Arm digital twin
+  ArmNode3D p0, p1, p2, p3, p4, p5, cL, cR;
+  ArmRenderer::computeFK(telemetry.armJointsDeg, p0, p1, p2, p3, p4, p5, cL, cR);
+  telemetry.armTcpMm[0] = p5.x;
+  telemetry.armTcpMm[1] = p5.y;
+  telemetry.armTcpMm[2] = p5.z;
 
   // Setup Onboard QMI8658
   if (qmi.begin(QMI_SDA_PIN, QMI_SCL_PIN, QMI_I2C_ADDR)) {
@@ -439,24 +1144,30 @@ void setup() {
   }
 
   // Setup Wi-Fi & ESP-NOW
+  WiFi.persistent(false);
   WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(false);
   WiFi.setSleep(false);
   esp_wifi_set_ps(WIFI_PS_NONE);
 
-  // Discover Rover / Router channel for zero-loss ESP-NOW link (default Ch 9)
-  int targetCh = 9;
-  int nNets = WiFi.scanNetworks(false, false, false, 150);
-  for (int i = 0; i < nNets; i++) {
-    String s = WiFi.SSID(i);
-    if (s == "Mecanum-Rover" || s == "REMOVED") {
-      targetCh = WiFi.channel(i);
-      break;
+  // Discover Rover / Router channel (in 2WD mode rover Wi-Fi is OFF and locked to ESP-NOW Ch 1)
+  int targetCh = 1;
+  if (telemetry.devMode != DEV_ROVER2WD) {
+    int nNets = WiFi.scanNetworks(false, false, false, 150);
+    for (int i = 0; i < nNets; i++) {
+      String s = WiFi.SSID(i);
+      if (s == "Mecanum-Rover" || s == "rover2wd" || s == "REMOVED") {
+        targetCh = WiFi.channel(i);
+        break;
+      }
     }
+    WiFi.scanDelete();
   }
-  WiFi.scanDelete();
-  esp_wifi_set_promiscuous(true);
-  esp_wifi_set_channel(targetCh, WIFI_SECOND_CHAN_NONE);
-  esp_wifi_set_promiscuous(false);
+  currentWifiCh = 0; // force initial channel lock via setWifiChannelSafe
+  setWifiChannelSafe((uint8_t)targetCh, millis());
+  r2wdHopCh = (uint8_t)targetCh;
+  last2wdChanHop = millis();
+  telemetry.r2wdWifiCh = currentWifiCh;
   Serial.printf("[REMOTE] MAC: %s, Locked Ch: %d\n", WiFi.macAddress().c_str(), WiFi.channel());
 
   if (esp_now_init() == ESP_OK) {
@@ -478,6 +1189,8 @@ void setup() {
   // Calibrate Joystick Center
   calibrateJoystick();
 
+  // Play startup confirmation chime after display init
+  haptics.play(FX_STARTUP);
   Serial.println("[REMOTE] Setup complete. Running main loop.");
 }
 
@@ -485,8 +1198,13 @@ void setup() {
 void loop() {
   unsigned long now = millis();
 
-  // High-rate polling backup for rotary encoder
-  processEncoder();
+  // Drain ESP-NOW RX queue safely in loop() context (peer locking, channel lock, telemetry updates)
+  processEspNowRxQueue(now);
+
+  // High-rate polling backup for continuous quadrature encoder
+  if (telemetry.encMode == 2) {
+    processEncoder();
+  }
 
   static unsigned long encSpinUntil = 0;
   static int8_t encSpinZ = 0;
@@ -495,37 +1213,102 @@ void loop() {
   if (telemetry.linked && (now - lastAckTime > 1200)) {
     telemetry.linked = false;
   }
-  static unsigned long lastChanHop = 0;
-  if (!telemetry.linked && (now - lastChanHop > 600)) {
-    lastChanHop = now;
-    static uint8_t hopCh = 1;
-    hopCh = (hopCh % 13) + 1;
-    esp_wifi_set_promiscuous(true);
-    esp_wifi_set_channel(hopCh, WIFI_SECOND_CHAN_NONE);
-    esp_wifi_set_promiscuous(false);
+  if (telemetry.r2wdLinked && (now - last2wdAckTime > 4000)) {
+    telemetry.r2wdLinked = false;
   }
-
-  // Haptics Requirement (b): Obstacle very close (<200mm), hysteresis (>250mm), cooldown >= 1.5s
-  static bool obsCloseActive = false;
-  static unsigned long lastObsBuzzMs = 0;
-  uint16_t minFrontRangeMm = 9999;
-  if (telemetry.ultraMm >= 25 && telemetry.ultraMm < minFrontRangeMm) minFrontRangeMm = telemetry.ultraMm;
-  if (telemetry.tofMm[0] >= 25 && telemetry.tofMm[0] < minFrontRangeMm) minFrontRangeMm = telemetry.tofMm[0];
-  if (telemetry.tofMm[1] >= 25 && telemetry.tofMm[1] < minFrontRangeMm) minFrontRangeMm = telemetry.tofMm[1];
-
-  if (!obsCloseActive) {
-    if (minFrontRangeMm < 200) {
-      obsCloseActive = true;
-      if (now - lastObsBuzzMs >= 1500) {
-        lastObsBuzzMs = now;
-        if (telemetry.hapticsOn) {
-          haptics.play(FX_ALERT);
-        }
+  if (telemetry.devMode == DEV_ROVER2WD) {
+    if (telemetry.r2wdLinked) {
+      r2wdHopCh = currentWifiCh;
+      last2wdChanHop = now;
+    } else if (now > 3500) {
+      unsigned long hopInterval = (r2wdHopCh == 1) ? 2000UL : 220UL;
+      if ((now - last2wdChanHop >= hopInterval) && (now - last2wdTxTime >= 15UL)) {
+        last2wdChanHop = now;
+        r2wdHopCh = (r2wdHopCh % 13) + 1;
+        setWifiChannelSafe(r2wdHopCh, now);
       }
     }
   } else {
-    if (minFrontRangeMm > 250) {
+    static unsigned long lastChanHop = 0;
+    static uint8_t hopCh = 1;
+    if (!telemetry.linked && !telemetry.armLinked && (now - lastChanHop > 600)) {
+      lastChanHop = now;
+      hopCh = (hopCh % 13) + 1;
+      setWifiChannelSafe(hopCh, now);
+    }
+  }
+
+  // Haptics Requirement (b): Obstacle very close (<200mm Mecanum / <250mm 2WD), hysteresis, cooldown
+  static bool obsCloseActive = false;
+  static bool rearCloseActive = false;
+  static unsigned long lastObsBuzzMs = 0;
+  static unsigned long lastObsWarnTickMs = 0;
+  static unsigned long lastRearBuzzMs = 0;
+  static unsigned long lastRearTickMs = 0;
+  if (telemetry.devMode == DEV_ROVER2WD) {
+    if (telemetry.r2wdLinked) {
+      const bool hasFrontUs = (telemetry.r2wdAuxMask & R2WD_AUX_SENS_US_FRONT) != 0;
+      uint16_t fMm = telemetry.r2wdMinFrontMm;
+      if (hasFrontUs && telemetry.r2wdSideLeftMm >= 25 && telemetry.r2wdSideLeftMm < fMm) {
+        fMm = telemetry.r2wdSideLeftMm;
+      }
+      if (!obsCloseActive) {
+        if (fMm >= 25 && fMm < 250) {
+          obsCloseActive = true;
+          if (now - lastObsBuzzMs >= 1000) {
+            lastObsBuzzMs = now;
+            if (telemetry.hapticsOn) haptics.play(FX_ALERT);
+          }
+        } else if (fMm >= 250 && fMm < 480 && telemetry.r2wdCmdThrPm > 150 && (now - lastObsWarnTickMs >= 1200)) {
+          lastObsWarnTickMs = now;
+          if (telemetry.hapticsOn) haptics.play(FX_TICK);
+        }
+      } else if (fMm > 300) {
+        obsCloseActive = false;
+      }
+
+      const bool hasRear = (telemetry.r2wdAuxMask & R2WD_AUX_SENS_US_REAR) != 0;
+      const bool rearStop = ((telemetry.r2wdAuxMask & R2WD_AUX_FLAG_REAR_STOP) != 0) || ((telemetry.r2wdCliffMask & 0x01) != 0);
+      const bool reversing = (telemetry.r2wdCmdThrPm < -120) || (telemetry.r2wdLinMms < -60);
+      if (hasRear && reversing) {
+        if (rearStop || telemetry.r2wdRearMm < 250) {
+          if ((!rearCloseActive || (now - lastRearBuzzMs >= 900)) && telemetry.hapticsOn) {
+            rearCloseActive = true;
+            lastRearBuzzMs = now;
+            haptics.play(FX_ALERT);
+          }
+        } else if (telemetry.r2wdRearMm < 480 && (now - lastRearTickMs >= 900)) {
+          lastRearTickMs = now;
+          if (telemetry.hapticsOn) haptics.play(FX_TICK);
+        }
+      }
+      if (!hasRear || (!rearStop && telemetry.r2wdRearMm > 300)) {
+        rearCloseActive = false;
+      }
+    } else {
       obsCloseActive = false;
+      rearCloseActive = false;
+    }
+  } else {
+    uint16_t minFrontRangeMm = 9999;
+    if (telemetry.ultraMm >= 25 && telemetry.ultraMm < minFrontRangeMm) minFrontRangeMm = telemetry.ultraMm;
+    if (telemetry.tofMm[0] >= 25 && telemetry.tofMm[0] < minFrontRangeMm) minFrontRangeMm = telemetry.tofMm[0];
+    if (telemetry.tofMm[1] >= 25 && telemetry.tofMm[1] < minFrontRangeMm) minFrontRangeMm = telemetry.tofMm[1];
+
+    if (!obsCloseActive) {
+      if (minFrontRangeMm < 200) {
+        obsCloseActive = true;
+        if (now - lastObsBuzzMs >= 1500) {
+          lastObsBuzzMs = now;
+          if (telemetry.hapticsOn) {
+            haptics.play(FX_ALERT);
+          }
+        }
+      }
+    } else {
+      if (minFrontRangeMm > 250) {
+        obsCloseActive = false;
+      }
     }
   }
 
@@ -615,27 +1398,23 @@ void loop() {
     }
   }
 
-  // 3. Encoder Knob Navigation & Diagnostics
+  // 3. Buttons & Encoder Knob Navigation
+  bool brakeBtn = (digitalRead(BTN_BRAKE_PIN) == LOW);
+  static bool btn7SawChord = false;
+  static bool lastBrakeState = false;
+  if (brakeBtn && !lastBrakeState) {
+    btn7SawChord = false;
+  }
   uint32_t nowUs = micros();
   uint32_t curGpio = GPIO.in;
   int rawClk  = (curGpio >> ENC_CLK_PIN) & 1;
   int rawDt17 = (curGpio >> ENC_DT_PIN) & 1;
   int rawDt10 = (curGpio >> ENC_DT_ALT_PIN) & 1;
   int rawSw   = (curGpio >> ENC_SW_PIN) & 1;
-  int activeDt = rawDt17;
+  int activeDt = readActiveDt(curGpio);
 
-  uint8_t curPinState = (rawClk << 1) | activeDt;
-
-  static uint32_t neutralSinceUs = 0;
-  if (curPinState == 0x03) {
-    if (neutralSinceUs == 0) neutralSinceUs = nowUs;
-    // Settled at neutral (1,1) for >= 18ms: spring return completed, re-arm for next clean deflection
-    if (!jogArmed && (nowUs - neutralSinceUs >= 18000UL)) {
-      jogArmed = true;
-      jogState = 0;
-    }
-  } else {
-    neutralSinceUs = 0;
+  if (telemetry.encMode != 2) {
+    pollJogEncoder(curGpio, nowUs);
   }
 
   int32_t delta = 0;
@@ -646,12 +1425,57 @@ void loop() {
 
   if (delta != 0) {
     const char* mStr = (telemetry.encMode == 0 ? "Jog" : (telemetry.encMode == 1 ? "3-Way" : "Cont"));
-    Serial.printf("[ENC] CLK:%d DT:%d (IO17) Step:%d Mode:%s\n",
-                  rawClk, activeDt, delta, mStr);
+    Serial.printf("[ENC] CLK:%d DT:%d (IO%u) Step:%ld Mode:%s\n",
+                  rawClk, activeDt, activeDtPinDetected, (long)delta, mStr);
     haptics.play(FX_TICK);
     if (ui.inMenu) {
-      if (delta > 0) ui.menuNext();
-      else ui.menuPrev();
+      if (delta > 0) ui.menuNext(telemetry);
+      else ui.menuPrev(telemetry);
+    } else if (telemetry.devMode == DEV_ARM) {
+      // 6-DOF Robotic Arm:
+      if (brakeBtn) {
+        // Holding Trigger IO7 + Knob: Orbit 3D arm model in real time for 360-degree inspection
+        telemetry.armCamYaw = fmodf(telemetry.armCamYaw + (float)delta * 8.0f + 360.0f, 360.0f);
+      } else if (telemetry.armCtrlMode == ARM_CTRL_PRESETS) {
+        telemetry.armPresetIdx = (telemetry.armPresetIdx + (delta > 0 ? 1 : 6)) % 7;
+        for (int i = 0; i < 6; i++) {
+          telemetry.armTargetDeg[i] = ARM_PRESETS[telemetry.armPresetIdx][i];
+          telemetry.armJointsDeg[i] = telemetry.armTargetDeg[i];
+        }
+        ArmNode3D p0, p1, p2, p3, p4, p5, cL, cR;
+        ArmRenderer::computeFK(telemetry.armJointsDeg, p0, p1, p2, p3, p4, p5, cL, cR);
+        telemetry.armTcpMm[0] = p5.x; telemetry.armTcpMm[1] = p5.y; telemetry.armTcpMm[2] = p5.z;
+        sendArmJointPacket(telemetry.armTargetDeg, 45, ARM_FLAG_ENABLE_POWER | ARM_FLAG_GRAVITY_COMP | ARM_FLAG_WRIST_STAB | ARM_FLAG_GRIP_COMPLY);
+      } else {
+        // Immediate local kinematic feedback: Knob jogs active joint angle across all arm views
+        uint8_t aj = (telemetry.armCtrlMode == ARM_CTRL_CARTESIAN && telemetry.armActiveJoint == 0) ? 2 : (telemetry.armActiveJoint % 6);
+        float step = 1.0f;
+        float prevVal = telemetry.armTargetDeg[aj];
+        float minVal = (aj == 5 ? 0.0f : -90.0f);
+        float maxVal = (aj == 5 ? 80.0f : 90.0f);
+        telemetry.armTargetDeg[aj] = constrain(telemetry.armTargetDeg[aj] + (float)delta * step, minVal, maxVal);
+        if ((telemetry.armTargetDeg[aj] == minVal || telemetry.armTargetDeg[aj] == maxVal) && telemetry.armTargetDeg[aj] != prevVal) {
+          haptics.play(FX_REACH_BOUNDARY);
+        }
+        telemetry.armJointsDeg[aj] = telemetry.armTargetDeg[aj];
+        ArmNode3D p0, p1, p2, p3, p4, p5, cL, cR;
+        ArmRenderer::computeFK(telemetry.armJointsDeg, p0, p1, p2, p3, p4, p5, cL, cR);
+        telemetry.armTcpMm[0] = p5.x; telemetry.armTcpMm[1] = p5.y; telemetry.armTcpMm[2] = p5.z;
+        sendArmJointPacket(telemetry.armTargetDeg, 35, ARM_FLAG_ENABLE_POWER | ARM_FLAG_GRAVITY_COMP | ARM_FLAG_WRIST_STAB | ARM_FLAG_GRIP_COMPLY);
+      }
+    } else if (telemetry.devMode == DEV_ROVER2WD) {
+      if (brakeBtn && ui.view == VIEW_R2WD_RADAR && telemetry.r2wdTof3dView) {
+        btn7SawChord = true;
+        telemetry.r2wdTofAzDeg += (float)delta * 10.0f;
+        while (telemetry.r2wdTofAzDeg > 180.0f) telemetry.r2wdTofAzDeg -= 360.0f;
+        while (telemetry.r2wdTofAzDeg < -180.0f) telemetry.r2wdTofAzDeg += 360.0f;
+        Serial.printf("[2WD] 3D ToF Orbit Az=%.0f deg\n", telemetry.r2wdTofAzDeg);
+      } else {
+        telemetry.r2wdMaxPwmPct = constrain((int)telemetry.r2wdMaxPwmPct + (delta > 0 ? 5 : -5), 15, 95);
+        r2wdLocalPwmUntil = now + 800;
+        if (!telemetry.r2wdLinked) r2wdLocalPwmPending = true;
+        Serial.printf("[2WD] Max PWM Cap: %u%%\n", telemetry.r2wdMaxPwmPct);
+      }
     } else {
       if (ui.view == VIEW_ATTITUDE) {
         // On the Rover 3D HUD Screen: Turn knob to smoothly rotate the 3D rover 360 degrees for inspection
@@ -677,9 +1501,13 @@ void loop() {
   if (now - lastEncDiag >= 1000) {
     lastEncDiag = now;
     const char* mStr = (telemetry.encMode == 0 ? "Jog/Spring" : (telemetry.encMode == 1 ? "3-Way Sw" : "Cont"));
-    Serial.printf("[ENC] Diagnostic: CLK(16):%d DT(17):%d DT_ALT(10):%d SW(18):%d | Active:IO%d Mode:%s JogSt:%d | Steps:%ld | Hits:%lu\n",
-                  rawClk, rawDt17, rawDt10, rawSw, activeDtPinDetected,
-                  mStr, jogState, encTotalSteps, encRawHits);
+    Serial.printf("[ENC] Diagnostic: CLK(16):%d DT(17):%d DT_ALT(10):%d SW(18):%d | Active:IO%u dtHigh:%u Mode:%s JogSt:%d Armed:%u | Steps:%ld | Hits:%lu (ClkF:%lu DtF:%lu)\n",
+                  rawClk, rawDt17, rawDt10, rawSw, activeDtPinDetected, encDtSeenHigh ? 1u : 0u,
+                  mStr, jogState, jogArmed ? 1u : 0u, (long)encTotalSteps, (unsigned long)encRawHits,
+                  (unsigned long)encClkFallHits, (unsigned long)encDtFallHits);
+    if (rawDt17 == 0 && activeDtPinDetected == ENC_DT_PIN && !encDtSeenHigh) {
+      Serial.println("[ENC] WARNING: IO17 stuck LOW (onboard 10k R6)! Move DT wire to IO10 (P1 Pin 10) or add 1k pullup to 3V3.");
+    }
   }
 
   // 4. Encoder Push Button (IO18):
@@ -700,7 +1528,7 @@ void loop() {
   // Active trigger WHILE holding knob down (no guessing when to release)
   if (encSw == LOW && !longPressHandled && (now - encDownAt >= 380)) {
     longPressHandled = true;
-    ui.toggleMenu();
+    ui.toggleMenu(telemetry);
     haptics.play(FX_DOUBLE_CLICK);
     Serial.printf("[REMOTE] Menu toggled via Knob Long-Press (inMenu=%d)\n", ui.inMenu);
   }
@@ -720,8 +1548,13 @@ void loop() {
         filteredRoll = 0.0f;
         haptics.play(FX_DOUBLE_CLICK);
         Serial.println("[ENC] 360 Inspection Yaw & IMU Reset to 0 deg");
+      } else if (telemetry.devMode == DEV_ROVER2WD && ui.view == VIEW_R2WD_RADAR && brakeBtn) {
+        btn7SawChord = true;
+        telemetry.r2wdTof3dView = !telemetry.r2wdTof3dView;
+        haptics.play(FX_CLICK);
+        Serial.printf("[2WD] ToF Radar View: %s\n", telemetry.r2wdTof3dView ? "3D 64-RAY" : "8x8 GRID");
       } else {
-        ui.nextView();
+        ui.nextView(telemetry.devMode);
         qmi.calibrateZero();
         filteredPitch = 0.0f;
         filteredRoll = 0.0f;
@@ -731,6 +1564,7 @@ void loop() {
   }
   lastEncSw = encSw;
   if (telemetry.hasTelem && now - telemetry.lastTelemMs > 1500) telemetry.hasTelem = false;
+  if (telemetry.armLinked && now - telemetry.lastArmTelemMs > 1500) telemetry.armLinked = false;
 
   // 5. Joystick Menu Navigation (Active only when ui.inMenu is true)
   static unsigned long joyNavLastMoveMs = 0;
@@ -763,11 +1597,11 @@ void loop() {
         if (fabsf(ny) >= fabsf(nx)) {
           // Stick UP / DOWN: moves selection between menu items
           if (ny > 0) {
-            ui.menuPrev();
+            ui.menuPrev(telemetry);
             haptics.play(FX_TICK);
             Serial.printf("[MENU-JOY] Stick UP -> Item: %d\n", ui.menuIndex);
           } else {
-            ui.menuNext();
+            ui.menuNext(telemetry);
             haptics.play(FX_TICK);
             Serial.printf("[MENU-JOY] Stick DOWN -> Item: %d\n", ui.menuIndex);
           }
@@ -804,7 +1638,7 @@ void loop() {
   // Long press while holding stick button down
   if (joySw == LOW && !joyLongPressHandled && (now - joySwDownAt >= 400)) {
     joyLongPressHandled = true;
-    ui.toggleMenu();
+    ui.toggleMenu(telemetry);
     haptics.play(FX_DOUBLE_CLICK);
     Serial.printf("[REMOTE] Menu toggled via Joystick Button Long-Press (inMenu=%d)\n", ui.inMenu);
   }
@@ -817,6 +1651,38 @@ void loop() {
         int act = ui.menuSelect(telemetry);
         handleMenuAction(act);
         Serial.printf("[MENU-JOY] Confirmed Item %d via Joystick Button (IO6)\n", ui.menuIndex);
+      } else if (telemetry.devMode == DEV_ARM) {
+        if (telemetry.armCtrlMode == ARM_CTRL_PRESETS) {
+          uint8_t pIdx = telemetry.armPresetIdx % 7;
+          for (int i = 0; i < 6; i++) telemetry.armTargetDeg[i] = ARM_PRESETS[pIdx][i];
+          sendArmJointPacket(telemetry.armTargetDeg, 45, ARM_FLAG_ENABLE_POWER | ARM_FLAG_GRAVITY_COMP | ARM_FLAG_WRIST_STAB | ARM_FLAG_GRIP_COMPLY);
+          haptics.play(FX_SUCCESS);
+          Serial.printf("[ARM] Executed Preset %d via Joystick Button\n", pIdx);
+        } else if (ui.view == VIEW_ARM_JOINTS || telemetry.armCtrlMode == ARM_CTRL_JOINT) {
+          telemetry.armActiveJoint = (telemetry.armActiveJoint + 1) % 6;
+          haptics.play(FX_CLICK);
+          Serial.printf("[ARM] Selected Joint via Joystick Button: J%d\n", telemetry.armActiveJoint + 1);
+        } else if (ui.view == VIEW_ARM_CONTROL) {
+          telemetry.armCtrlMode = (telemetry.armCtrlMode + 1) % 4;
+          haptics.play(FX_CLICK);
+          Serial.printf("[ARM] Control Mode cycled to: %d\n", telemetry.armCtrlMode);
+        } else {
+          telemetry.armActiveJoint = (telemetry.armActiveJoint + 1) % 6;
+          haptics.play(FX_CLICK);
+          Serial.printf("[ARM] Selected Joint via Joystick Button: J%d\n", telemetry.armActiveJoint + 1);
+        }
+      } else if (telemetry.devMode == DEV_ROVER2WD) {
+        telemetry.r2wdEStop = false;
+        telemetry.r2wdReturnHome = false;
+        telemetry.r2wdMode = (telemetry.r2wdMode == R2WD_MODE_ROS2_NAV) ? R2WD_MODE_TABLE
+                           : (telemetry.r2wdMode == R2WD_MODE_TABLE) ? R2WD_MODE_MANUAL
+                           : (telemetry.r2wdMode == R2WD_MODE_BENCH) ? R2WD_MODE_MANUAL
+                           : (telemetry.r2wdMode + 1);
+        r2wdModeAuthoritativeUntil = now + 1200;
+        if (!telemetry.r2wdLinked) r2wdLocalModePending = true;
+        haptics.play(FX_MODE_SWITCH);
+        savePreferences();
+        Serial.printf("[2WD] Mode switched via Joystick SW to: %u\n", telemetry.r2wdMode);
       } else {
         uint8_t nextMode;
         switch (telemetry.roverMode) {
@@ -838,15 +1704,92 @@ void loop() {
   }
   lastJoySw = joySw;
 
-  // 6. Push Buttons: IO7 = Active Brake, IO8 = Full Throttle / Push-to-Gyrate Clutch
-  bool brakeBtn = (digitalRead(BTN_BRAKE_PIN) == LOW);
+  // 6. Push Buttons: IO7 = Active Brake / 2WD E-STOP, IO8 = Full Throttle / Dead-man / Claw / Arm E-STOP
+  brakeBtn = (digitalRead(BTN_BRAKE_PIN) == LOW);
   bool throttleBtn = (digitalRead(BTN_THROTTLE_PIN) == LOW);
 
-  static bool lastBrakeState = false;
   static bool lastThrottleState = false;
 
-  if (brakeBtn && !lastBrakeState) {
+  // In Arm mode:
+  // Button 2 (IO8) short click toggles claw open (0%) <-> closed (75%)!
+  // Button 2 (IO8) long press (>= 500ms) triggers ARM E-STOP!
+  static unsigned long btn8DownAt = 0;
+  static bool btn8LongHandled = false;
+  if (!lastThrottleState && throttleBtn) {
+    btn8DownAt = now;
+    btn8LongHandled = false;
+  }
+  if (throttleBtn && !btn8LongHandled && (now - btn8DownAt >= 500) && telemetry.devMode == DEV_ARM) {
+    btn8LongHandled = true;
+    telemetry.isEStop = !telemetry.isEStop;
+    uint8_t flags = telemetry.isEStop ? 0x00 : (ARM_FLAG_ENABLE_POWER | ARM_FLAG_GRAVITY_COMP | ARM_FLAG_WRIST_STAB | ARM_FLAG_GRIP_COMPLY);
+    sendArmCartPacket(0, 0, 0, 0, 0, (uint8_t)lroundf(telemetry.armTargetDeg[5]*100.0f/80.0f), flags);
+    haptics.play(FX_IMPACT);
+    Serial.println("[ARM] Emergency Stop Toggled via IO8 Long-Press!");
+  }
+  if (lastThrottleState && !throttleBtn && telemetry.devMode == DEV_ARM) {
+    if (!btn8LongHandled && (now - btn8DownAt > 20)) {
+      // Toggle gripper claw
+      if (telemetry.armTargetDeg[5] > 40.0f) telemetry.armTargetDeg[5] = 5.0f; // Open
+      else telemetry.armTargetDeg[5] = 68.0f; // Close
+      telemetry.armJointsDeg[5] = telemetry.armTargetDeg[5];
+      uint8_t gripPct = (uint8_t)lroundf(telemetry.armTargetDeg[5] * 100.0f / 80.0f);
+      uint8_t flags = ARM_FLAG_ENABLE_POWER | ARM_FLAG_GRAVITY_COMP | ARM_FLAG_WRIST_STAB | ARM_FLAG_GRIP_COMPLY;
+      sendArmCartPacket(0, 0, 0, 0, 0, gripPct, flags);
+      sendArmJointPacket(telemetry.armTargetDeg, 45, flags);
+      haptics.play(FX_CLICK);
+      Serial.printf("[ARM] Gripper toggled to %.0f deg (%d%%)\n", telemetry.armTargetDeg[5], gripPct);
+    }
+  }
+
+  // Quick device mode toggle chord: Holding Button 1 (IO7) + Button 2 (IO8) >= 600ms cycles MECANUM -> ARM -> 2WD!
+  static unsigned long btnChordDownAt = 0;
+  static bool btnChordHandled = false;
+  bool isChordActive = (brakeBtn && throttleBtn);
+  if (isChordActive) {
+    btn7SawChord = true;
+  }
+  if (!isChordActive) {
+    btnChordDownAt = now;
+    btnChordHandled = false;
+  } else if (!btnChordHandled && (now - btnChordDownAt >= 600)) {
+    btnChordHandled = true;
+    telemetry.devMode = (telemetry.devMode + 1) % DEV_COUNT;
+    ui.setDeviceMode(telemetry.devMode);
+    if (telemetry.devMode == DEV_ROVER2WD && !telemetry.r2wdLinked) {
+      r2wdHopCh = 1;
+      last2wdChanHop = now;
+      setWifiChannelSafe(1, now);
+    }
+    haptics.play(FX_MODE_SWITCH);
+    savePreferences();
+    Serial.printf("[REMOTE] Device Mode switched via Button Chord (IO7+IO8) to: %s\n",
+                  telemetry.devMode == DEV_ARM ? "ARM 6-DOF" : (telemetry.devMode == DEV_ROVER2WD ? "2WD ROVER" : "ROVER MECANUM"));
+  }
+
+  if (brakeBtn && !lastBrakeState && telemetry.devMode == DEV_ROVER) {
     sendPacket(PKT_STOP, 0, 0, 0, 0, 0); // Immediate dynamic brake stop
+  }
+  if (brakeBtn && !lastBrakeState && telemetry.devMode == DEV_ROVER2WD && !ui.inMenu) {
+    if (now - lastChanSwitchMs >= 25UL) {
+      send2wdPacket(0, 0, telemetry.r2wdEStop ? R2WD_S3_FLAG_ESTOP : 0);
+    }
+  }
+  if (!brakeBtn && lastBrakeState && telemetry.devMode == DEV_ROVER2WD && !btn7SawChord && !ui.inMenu) {
+    telemetry.r2wdEStop = !telemetry.r2wdEStop;
+    r2wdModeAuthoritativeUntil = now + 1200;
+    if (!telemetry.r2wdLinked) r2wdLocalModePending = true;
+    if (telemetry.r2wdEStop) {
+      telemetry.r2wdReturnHome = false;
+      if (now - lastChanSwitchMs >= 25UL) {
+        send2wdPacket(0, 0, R2WD_S3_FLAG_ESTOP);
+      }
+      haptics.play(FX_ESTOP);
+      Serial.println("[2WD] E-STOP LATCHED via IO7");
+    } else {
+      haptics.play(FX_DOUBLE_CLICK);
+      Serial.println("[2WD] E-STOP CLEARED via IO7");
+    }
   }
   lastBrakeState = brakeBtn;
   lastThrottleState = throttleBtn;
@@ -858,34 +1801,37 @@ void loop() {
   int8_t cmdX = 0, cmdY = 0, cmdZ = 0;
   uint8_t flags = 0;
 
+  // Ramp variables lifted out of Air Remote branch so menu/brake/E-Stop always resets slew momentum
+  static float airRampY = 0.0f;
+  static float airRampTurn = 0.0f;
+  static unsigned long lastAirRampTime = 0;
+
   if (ui.inMenu) {
     // Menu active: rover clamped to 0 stop for safety
     cmdX = 0;
     cmdY = 0;
     cmdZ = 0;
     telemetry.deadmanEngaged = false;
-  } else if (brakeBtn) {
-    // Dynamic brake zeroes all drive commands
+    airRampY = 0.0f;
+    airRampTurn = 0.0f;
+    lastAirRampTime = now;
+  } else if ((brakeBtn && (telemetry.devMode == DEV_ROVER || telemetry.devMode == DEV_ROVER2WD)) ||
+             (telemetry.devMode == DEV_ROVER2WD && telemetry.r2wdEStop)) {
+    // Dynamic brake / E-STOP zeroes all drive commands
     cmdX = 0;
     cmdY = 0;
     cmdZ = 0;
     telemetry.deadmanEngaged = false;
+    airRampY = 0.0f;
+    airRampTurn = 0.0f;
+    lastAirRampTime = now;
   } else if (telemetry.ctrlSource == CTRL_AIR_REMOTE) {
     // ---------------- Fine-tuned IMU Air Tilt Motion Engine ----------------
     // Push-to-Gyrate Switch: IO8 acts as active deadman clutch switch.
-    // When IO8 is NOT pressed: drive commands are clamped to 0 (cmdX=0, cmdY=0, cmdZ=0),
-    // artificial horizon tilts visually on screen, status banner displays "HOLD [BOOST/IO8] TO DRIVE".
-    // When IO8 IS pressed: tilt angle drives rover at high-speed tank rotation/speed,
-    // status banner displays "ENGAGED - DRIVING".
     telemetry.deadmanEngaged = throttleBtn;
 
-    // Static ramp variables for silky-smooth slew-rate acceleration easing
-    static float airRampY = 0.0f;
-    static float airRampTurn = 0.0f;
-    static unsigned long lastAirRampTime = 0;
-
     if (!throttleBtn) {
-      // Clutched / Stopped: gently discharge ramp to zero
+      // Clutched / Stopped: immediately discharge ramp to zero
       airRampY = 0.0f;
       airRampTurn = 0.0f;
       lastAirRampTime = now;
@@ -930,7 +1876,6 @@ void loop() {
       if (fabsf(throtDeg) > DEADBAND_DEG) {
         float u = (fabsf(throtDeg) - DEADBAND_DEG) / (MAX_TILT_DEG - DEADBAND_DEG);
         u = constrain(u, 0.0f, 1.0f);
-        // Progressive cubic easing: ultra-gentle micro-crawl at small tilts, gradual speed buildup
         float eased = u * u * u;
         effThrot = (throtDeg > 0 ? 1.0f : -1.0f) * eased;
       }
@@ -944,14 +1889,13 @@ void loop() {
         effTurn = (steerDeg > 0 ? 1.0f : -1.0f) * eased;
       }
 
-      // Scaled responsiveness from user speed limit setting
-      float spdFactor = telemetry.speedLimit / 100.0f;
+      // 2WD uses r2wdMaxPwmPct on rover side rather than hidden Mecanum speedLimit
+      float spdFactor = (telemetry.devMode == DEV_ROVER2WD) ? 1.0f : (telemetry.speedLimit / 100.0f);
       float targetY = effThrot * 100.0f * spdFactor;
       float targetTurn = effTurn * 100.0f * spdFactor;
 
-      // Gentle, gradual acceleration ramp (~4.2s from 0 to 100%), responsive deceleration for safety
-      float rampUpStep = 24.0f * dtRamp;    // ~0.48 units per 20ms: builds speed gradually and smoothly
-      float rampDownStep = 150.0f * dtRamp; // ~3.0 units per 20ms: controlled braking
+      float rampUpStep = 24.0f * dtRamp;
+      float rampDownStep = 150.0f * dtRamp;
       float rampUpTurnStep = 28.0f * dtRamp;
       float rampDownTurnStep = 150.0f * dtRamp;
 
@@ -974,13 +1918,11 @@ void loop() {
       int finalY = (int)roundf(airRampY);
       int finalTurn = (int)roundf(airRampTurn);
 
-      if (telemetry.roverMode == MODE_TANK) {
-        // High-speed Tank mode: Pitch = Fwd/Rev, Roll = Pivot rotation (cmdZ)
+      if (telemetry.devMode == DEV_ROVER2WD || telemetry.roverMode == MODE_TANK) {
         cmdY = constrain(finalY, -100, 100);
         cmdZ = constrain(finalTurn, -100, 100);
         cmdX = 0;
       } else {
-        // Omni-directional strafe modes
         cmdY = constrain(finalY, -100, 100);
         cmdX = constrain(finalTurn, -100, 100);
         cmdZ = 0;
@@ -989,6 +1931,9 @@ void loop() {
   } else {
     // Standard Analog Joystick Mode (VRx on GPIO 2, VRy on GPIO 4)
     telemetry.deadmanEngaged = false;
+    airRampY = 0.0f;
+    airRampTurn = 0.0f;
+    lastAirRampTime = now;
     int rawX = analogRead(JOY_X_PIN);
     int rawY = analogRead(JOY_Y_PIN);
 
@@ -1013,36 +1958,36 @@ void loop() {
     nx = applyExpo(nx, expo);
     ny = applyExpo(ny, expo);
 
-    // Full resolution directional commands [-100 .. +100]
-    cmdX = constrain((int)roundf(nx * 100.0f) + telemetry.trimStrafe, -100, 100);
-    cmdY = constrain((int)roundf(ny * 100.0f) + telemetry.trimFwd, -100, 100);
-    cmdZ = constrain((int)telemetry.trimYaw, -100, 100);
+    int16_t trimX = (telemetry.devMode == DEV_ROVER2WD) ? 0 : telemetry.trimStrafe;
+    int16_t trimY = (telemetry.devMode == DEV_ROVER2WD) ? 0 : telemetry.trimFwd;
+    int16_t trimZ = (telemetry.devMode == DEV_ROVER2WD) ? 0 : telemetry.trimYaw;
 
-    // Full Throttle Button (IO8): Boosts to 100% full speed
-    if (throttleBtn) {
+    // Full resolution directional commands [-100 .. +100]
+    cmdX = constrain((int)roundf(nx * 100.0f) + trimX, -100, 100);
+    cmdY = constrain((int)roundf(ny * 100.0f) + trimY, -100, 100);
+    cmdZ = constrain((int)trimZ, -100, 100);
+
+    // Clean Boost/Deadman Button (IO8): boosts active stick direction, keeps neutral stick at 0
+    if (throttleBtn && (telemetry.devMode == DEV_ROVER || telemetry.devMode == DEV_ROVER2WD)) {
       flags |= FLAG_TURBO;
-      if (fabsf(nx) < 0.08f && fabsf(ny) < 0.08f) {
-        // Neutral stick: launch full throttle straight forward
-        cmdY = 100;
-        cmdX = 0;
+      float mag = sqrtf(nx * nx + ny * ny);
+      if (mag >= 0.08f) {
+        cmdX = constrain((int)roundf(nx / mag * 100.0f), -100, 100);
+        cmdY = constrain((int)roundf(ny / mag * 100.0f), -100, 100);
       } else {
-        // Stick active: boost directional magnitude to 100%
-        float mag = sqrtf(nx * nx + ny * ny);
-        if (mag > 0.05f) {
-          cmdX = constrain((int)roundf(nx / mag * 100.0f), -100, 100);
-          cmdY = constrain((int)roundf(ny / mag * 100.0f), -100, 100);
-        }
+        cmdX = 0;
+        cmdY = 0;
       }
     }
 
-    // Inject Rotary Encoder spin pulse if active and joystick is not actively steering
-    if (now < encSpinUntil && abs(cmdZ) < 15) {
+    // Inject Rotary Encoder spin pulse only for Mecanum Rover (2WD uses encoder for Max PWM cap)
+    if (telemetry.devMode == DEV_ROVER && now < encSpinUntil && abs(cmdZ) < 15) {
       cmdZ = encSpinZ;
     }
   }
 
-  // Also inject encoder spin in Air Remote mode if not turning hard
-  if (telemetry.ctrlSource == CTRL_AIR_REMOTE && now < encSpinUntil && abs(cmdZ) < 15) {
+  // Also inject encoder spin in Air Remote mode for Mecanum Rover only
+  if (telemetry.devMode == DEV_ROVER && telemetry.ctrlSource == CTRL_AIR_REMOTE && now < encSpinUntil && abs(cmdZ) < 15) {
     cmdZ = encSpinZ;
   }
 
@@ -1055,18 +2000,176 @@ void loop() {
   telemetry.curZ = cmdZ;
 
   // 8. Transmit Control Packet (50Hz = every 20ms, or immediately on command change for zero lag)
-  static unsigned long lastTxTime = 0;
-  static int8_t prevX = 0, prevY = 0, prevZ = 0;
-  static uint8_t prevFlags = 0;
-  bool isEncSpinning = (now < encSpinUntil);
-  bool cmdChanged = (abs(cmdX - prevX) >= 2 || abs(cmdY - prevY) >= 2 || abs(cmdZ - prevZ) >= 2 || flags != prevFlags || isEncSpinning);
-  if ((cmdChanged && (now - lastTxTime >= 8)) || (now - lastTxTime >= 20)) {
-    lastTxTime = now;
-    prevX = cmdX; prevY = cmdY; prevZ = cmdZ; prevFlags = flags;
-    if (brakeBtn) {
-      sendPacket(PKT_STOP, 0, 0, 0, 0, 0);
-    } else {
-      sendPacket(PKT_DRIVE, cmdX, cmdY, cmdZ, 0, flags);
+  if (telemetry.devMode == DEV_ARM) {
+    // 6-DOF Robotic Arm Control Transmission (30ms rate)
+    static unsigned long lastArmTxTime = 0;
+    if (now - lastArmTxTime >= 30) {
+      lastArmTxTime = now;
+      if (!ui.inMenu && !telemetry.isEStop) {
+        uint8_t flags = ARM_FLAG_ENABLE_POWER | ARM_FLAG_GRAVITY_COMP | ARM_FLAG_WRIST_STAB | ARM_FLAG_GRIP_COMPLY;
+        uint8_t gripPct = (uint8_t)lroundf(telemetry.armTargetDeg[5] * 100.0f / 80.0f);
+        if (telemetry.armCtrlMode == ARM_CTRL_CARTESIAN) {
+          int8_t dx = cmdY;
+          int8_t dy = cmdX;
+          int8_t dz = (now < armCartDzUntil) ? armCartDzRate : 0;
+          sendArmCartPacket(dx, dy, dz, 0, 0, gripPct, flags);
+
+          // Immediate local kinematic feedback on screen (both online and offline)
+          if (abs(dy) > 4 || abs(dx) > 4 || dz != 0) {
+            telemetry.armTargetDeg[0] = constrain(telemetry.armTargetDeg[0] + (float)dy * 0.025f, -90.0f, 90.0f);
+            telemetry.armTargetDeg[1] = constrain(telemetry.armTargetDeg[1] + (float)dx * 0.025f, -85.0f, 85.0f);
+            if (dz != 0) {
+              telemetry.armTargetDeg[2] = constrain(telemetry.armTargetDeg[2] + (float)dz * 0.025f, -90.0f, 90.0f);
+            }
+            telemetry.armJointsDeg[0] = telemetry.armTargetDeg[0];
+            telemetry.armJointsDeg[1] = telemetry.armTargetDeg[1];
+            if (dz != 0) telemetry.armJointsDeg[2] = telemetry.armTargetDeg[2];
+            ArmNode3D p0, p1, p2, p3, p4, p5, cL, cR;
+            ArmRenderer::computeFK(telemetry.armJointsDeg, p0, p1, p2, p3, p4, p5, cL, cR);
+            telemetry.armTcpMm[0] = p5.x; telemetry.armTcpMm[1] = p5.y; telemetry.armTcpMm[2] = p5.z;
+          }
+        } else if (telemetry.armCtrlMode == ARM_CTRL_AIR_TILT) {
+          int8_t dp = (int8_t)constrain(telemetry.ctrlPitchDeg * 2.0f, -80.0f, 80.0f);
+          int8_t dr = (int8_t)constrain(telemetry.ctrlRollDeg * 2.0f, -80.0f, 80.0f);
+          sendArmCartPacket(0, 0, 0, dp, dr, gripPct, flags);
+          telemetry.armTargetDeg[3] = constrain(telemetry.ctrlPitchDeg, -85.0f, 85.0f);
+          telemetry.armTargetDeg[4] = constrain(telemetry.ctrlRollDeg, -90.0f, 90.0f);
+          telemetry.armJointsDeg[3] = telemetry.armTargetDeg[3];
+          telemetry.armJointsDeg[4] = telemetry.armTargetDeg[4];
+          ArmNode3D p0, p1, p2, p3, p4, p5, cL, cR;
+          ArmRenderer::computeFK(telemetry.armJointsDeg, p0, p1, p2, p3, p4, p5, cL, cR);
+          telemetry.armTcpMm[0] = p5.x; telemetry.armTcpMm[1] = p5.y; telemetry.armTcpMm[2] = p5.z;
+        } else if (telemetry.armCtrlMode == ARM_CTRL_JOINT) {
+          // Joint selection via Joy L/R & rapid jog via Joy U/D
+          int rawX = analogRead(JOY_X_PIN);
+          int rawY = analogRead(JOY_Y_PIN);
+          float nx = (float)(rawX - joyCenterX) / JOY_ACTIVE_SPAN;
+          float ny = (float)(joyCenterY - rawY) / JOY_ACTIVE_SPAN;
+
+          static bool joyJointLatch = false;
+          if (fabsf(nx) > 0.60f) {
+            if (!joyJointLatch) {
+              joyJointLatch = true;
+              if (nx > 0) telemetry.armActiveJoint = (telemetry.armActiveJoint + 1) % 6;
+              else telemetry.armActiveJoint = (telemetry.armActiveJoint + 5) % 6;
+              haptics.play(FX_CLICK);
+              Serial.printf("[ARM] Selected Joint via Joystick: J%d\n", telemetry.armActiveJoint + 1);
+            }
+          } else if (fabsf(nx) < 0.25f) {
+            joyJointLatch = false;
+          }
+
+          static unsigned long lastJoyRapidJog = 0;
+          if (fabsf(ny) > 0.35f && (now - lastJoyRapidJog >= 80)) {
+            lastJoyRapidJog = now;
+            uint8_t aj = telemetry.armActiveJoint % 6;
+            float step = (ny > 0) ? 3.0f : -3.0f;
+            float prevVal = telemetry.armTargetDeg[aj];
+            float minVal = (aj == 5 ? 0.0f : -90.0f);
+            float maxVal = (aj == 5 ? 80.0f : 90.0f);
+            telemetry.armTargetDeg[aj] = constrain(telemetry.armTargetDeg[aj] + step, minVal, maxVal);
+            if ((telemetry.armTargetDeg[aj] == minVal || telemetry.armTargetDeg[aj] == maxVal) && telemetry.armTargetDeg[aj] != prevVal) {
+              haptics.play(FX_REACH_BOUNDARY);
+            } else {
+              haptics.play(FX_TICK);
+            }
+            telemetry.armJointsDeg[aj] = telemetry.armTargetDeg[aj];
+            ArmNode3D p0, p1, p2, p3, p4, p5, cL, cR;
+            ArmRenderer::computeFK(telemetry.armJointsDeg, p0, p1, p2, p3, p4, p5, cL, cR);
+            telemetry.armTcpMm[0] = p5.x; telemetry.armTcpMm[1] = p5.y; telemetry.armTcpMm[2] = p5.z;
+            sendArmJointPacket(telemetry.armTargetDeg, 35, flags);
+          }
+        }
+      }
+    }
+    // Simulation / offline visual mirror: keep digital twin smoothly synchronized
+    if (!telemetry.armLinked) {
+      for (int i = 0; i < 6; i++) {
+        telemetry.armJointsDeg[i] = telemetry.armJointsDeg[i] * 0.80f + telemetry.armTargetDeg[i] * 0.20f;
+      }
+      ArmNode3D p0, p1, p2, p3, p4, p5, cL, cR;
+      ArmRenderer::computeFK(telemetry.armJointsDeg, p0, p1, p2, p3, p4, p5, cL, cR);
+      telemetry.armTcpMm[0] = p5.x;
+      telemetry.armTcpMm[1] = p5.y;
+      telemetry.armTcpMm[2] = p5.z;
+    }
+  } else if (telemetry.devMode == DEV_ROVER2WD) {
+    // 2WD Autonomous Rover ESP-NOW Control Transmission (50Hz, 10ms on change, guarded against mid-hop TX)
+    static int16_t prev2wdThr = 0, prev2wdStr = 0;
+    static uint8_t prev2wdFlags = 0, prev2wdMode = 255, prev2wdTxPwm = 0;
+
+    int16_t thrPm = 0;
+    int16_t strPm = 0;
+    if (!ui.inMenu && !telemetry.r2wdEStop && !brakeBtn) {
+      if (telemetry.ctrlSource == CTRL_AIR_REMOTE) {
+        thrPm = (int16_t)cmdY * 10;
+        strPm = (int16_t)cmdZ * 10;
+      } else {
+        thrPm = (int16_t)cmdY * 10;
+        strPm = (int16_t)cmdX * 10;
+      }
+    }
+
+    uint8_t s3Flags = 0;
+    if (telemetry.r2wdEStop) s3Flags |= R2WD_S3_FLAG_ESTOP;
+    if (throttleBtn) s3Flags |= R2WD_S3_FLAG_DEADMAN_HELD;
+    if (telemetry.ctrlSource == CTRL_AIR_REMOTE && telemetry.deadmanEngaged &&
+        !ui.inMenu && !telemetry.r2wdEStop && !brakeBtn && (thrPm != 0 || strPm != 0)) {
+      s3Flags |= R2WD_S3_FLAG_AIR_GESTURE;
+    }
+    if (now < r2wdScan360Until) s3Flags |= R2WD_S3_FLAG_360_SCAN;
+    if (telemetry.r2wdReturnHome && !telemetry.r2wdEStop) s3Flags |= R2WD_S3_FLAG_RETURN_HOME;
+    if (telemetry.r2wdUseMag) s3Flags |= R2WD_S3_FLAG_USE_MAG;
+    if (telemetry.r2wdInvLeft) s3Flags |= R2WD_S3_FLAG_INVERT_LEFT;
+    if (telemetry.r2wdInvRight) s3Flags |= R2WD_S3_FLAG_INVERT_RIGHT;
+
+    telemetry.r2wdCmdThrPm = thrPm;
+    telemetry.r2wdCmdStrPm = strPm;
+
+    uint8_t effMode = r2wdEffMode(thrPm, strPm);
+    if (!telemetry.r2wdEStop && effMode == R2WD_MODE_MANUAL &&
+        (telemetry.r2wdMode == R2WD_MODE_SCURVE ||
+         telemetry.r2wdMode == R2WD_MODE_ROS2_NAV ||
+         telemetry.r2wdMode == R2WD_MODE_TABLE)) {
+      telemetry.r2wdMode = R2WD_MODE_MANUAL;
+      r2wdModeAuthoritativeUntil = now + 1200;
+      Serial.println("[2WD] Intentional stick takeover -> MANUAL");
+    }
+
+    uint8_t txPwm = (now < r2wdLocalPwmUntil) ? telemetry.r2wdMaxPwmPct : 0u;
+    bool changed = (abs(thrPm - prev2wdThr) >= 20 || abs(strPm - prev2wdStr) >= 20 ||
+                    s3Flags != prev2wdFlags || effMode != prev2wdMode || txPwm != prev2wdTxPwm);
+    bool chSettled = (now - lastChanSwitchMs >= 25UL);
+    bool preHopQuiet = false;
+    if (!telemetry.r2wdLinked && now > 3500) {
+      unsigned long hopInterval = (r2wdHopCh == 1) ? 2000UL : 220UL;
+      if (now - last2wdChanHop >= hopInterval - 18UL) preHopQuiet = true;
+    }
+    unsigned long baseInterval = telemetry.r2wdLinked ? 20UL : 100UL;
+    if (chSettled && !preHopQuiet &&
+        ((changed && (now - last2wdTxTime >= 10UL)) || (now - last2wdTxTime >= baseInterval))) {
+      prev2wdThr = thrPm;
+      prev2wdStr = strPm;
+      prev2wdFlags = s3Flags;
+      prev2wdMode = effMode;
+      prev2wdTxPwm = txPwm;
+      send2wdPacket(thrPm, strPm, s3Flags);
+    }
+  } else {
+    // Mecanum Rover Control Transmission
+    static unsigned long lastTxTime = 0;
+    static int8_t prevX = 0, prevY = 0, prevZ = 0;
+    static uint8_t prevFlags = 0;
+    bool isEncSpinning = (now < encSpinUntil);
+    bool cmdChanged = (abs(cmdX - prevX) >= 2 || abs(cmdY - prevY) >= 2 || abs(cmdZ - prevZ) >= 2 || flags != prevFlags || isEncSpinning);
+    if ((cmdChanged && (now - lastTxTime >= 8)) || (now - lastTxTime >= 20)) {
+      lastTxTime = now;
+      prevX = cmdX; prevY = cmdY; prevZ = cmdZ; prevFlags = flags;
+      if (brakeBtn) {
+        sendPacket(PKT_STOP, 0, 0, 0, 0, 0);
+      } else {
+        sendPacket(PKT_DRIVE, cmdX, cmdY, cmdZ, 0, flags);
+      }
     }
   }
 

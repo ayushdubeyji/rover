@@ -154,7 +154,11 @@ latest_telemetry: Dict[str, Any] = {
     "auto_state_name": "CLEAR CRUISE",
     "auto_state_desc": "Full corridor clear cruise",
     "auto_state_color": "#00ff88",
-    "auto_target_heading": 0.0
+    "auto_target_heading": 0.0,
+    "pan": 1500,
+    "tilt": 1500,
+    "remote_mode": "DRIVE",
+    "scroll_active": True
 }
 
 last_udp_packet_time = 0.0
@@ -523,6 +527,27 @@ async def ros2_autonomy_computation_loop():
 
 def process_rover_payload(payload_str: str, link_label: str = "UDP"):
     global last_udp_packet_time
+    if payload_str.startswith("ROVER_MODE:"):
+        latest_telemetry["remote_mode"] = payload_str.strip().split(":", 1)[1].strip()
+        return
+    if payload_str.startswith("CMD:ROVER_GIMBAL"):
+        parts = payload_str.strip().split()
+        if len(parts) >= 3:
+            try:
+                latest_telemetry["pan"] = int(parts[1])
+                latest_telemetry["tilt"] = int(parts[2])
+            except Exception:
+                pass
+        return
+    if payload_str.startswith("G,"):
+        parts = payload_str.strip().split(",")
+        if len(parts) >= 3:
+            try:
+                latest_telemetry["pan"] = int(parts[1])
+                latest_telemetry["tilt"] = int(parts[2])
+            except Exception:
+                pass
+        return
     if payload_str.startswith("R,"):
         parts = payload_str.strip().split(",")
         if len(parts) >= 6:
@@ -999,6 +1024,28 @@ async def websocket_telemetry_endpoint(websocket: WebSocket):
                         ros_node_bridge.pub_mode.publish(m_msg)
                     latest_telemetry["mode"] = mode_val
                     latest_telemetry["mode_name"] = MODE_NAMES.get(mode_val, "Custom")
+
+                elif msg_type == "pan_tilt":
+                    pan_val = float(data.get("pan", 1500.0))
+                    tilt_val = float(data.get("tilt", 1500.0))
+                    latest_telemetry["pan"] = int(pan_val)
+                    latest_telemetry["tilt"] = int(tilt_val)
+                    gcmd = f"G,{int(pan_val)},{int(tilt_val)}\n".encode("ascii")
+                    targets = set()
+                    if last_rover_addr:
+                        targets.add((last_rover_addr[0], 8888))
+                    targets.add(("192.168.0.105", 8888))
+                    targets.add(("192.168.0.101", 8888))
+                    for target in targets:
+                        try:
+                            udp_cmd_sock.sendto(gcmd, target)
+                        except Exception:
+                            pass
+                    if ros_node_bridge and rclpy:
+                        pt_msg = Vector3()
+                        pt_msg.x = pan_val
+                        pt_msg.y = tilt_val
+                        ros_node_bridge.pub_pan_tilt.publish(pt_msg)
 
             except Exception:
                 pass

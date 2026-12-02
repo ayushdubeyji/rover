@@ -1,8 +1,10 @@
 #include <Arduino.h>
 #include <WiFi.h>
 #include <esp_now.h>
+#include <esp_wifi.h>
 #include <Adafruit_NeoPixel.h>
 #include "rover_link.h"
+#include "arm_link.h"
 
 // ==============================================================================
 // Hardware Configuration for LOLIN C3 Mini (ESP32-C3)
@@ -51,6 +53,12 @@ float cached_heading = 0.0f;
 bool cached_crash_prot = true;
 bool cached_impact = false;
 
+// 6-DOF Robotic Arm Telemetry & State Cache
+int16_t cached_arm_cdeg[6] = {0, 2000, 3500, 1500, 0, 2000};
+uint16_t cached_arm_pwm[6] = {1500, 1500, 1500, 1500, 1500, 1500};
+uint8_t cached_arm_state = ARM_STATE_IDLE;
+uint32_t lastArmRecvMs = 0;
+
 // Optional encoder tick counters
 #if ENABLE_C3_ENCODERS
 volatile int32_t enc_counts[4] = {0, 0, 0, 0};
@@ -73,12 +81,9 @@ void onEspNowRecv(const esp_now_recv_info_t *info, const uint8_t *data, int len)
 #else
 void onEspNowRecv(const uint8_t *src_mac, const uint8_t *data, int len) {
 #endif
-  if (len != sizeof(RoverPkt) || data[0] != PKT_MAGIC) return;
+  if (len < 1) return;
 
-  RoverPkt pkt;
-  memcpy(&pkt, data, sizeof(RoverPkt));
-
-  // Auto-pair with sender
+  // Auto-pair with sender regardless of Rover or Arm message
   if (!remoteKnown || memcmp(remoteMac, src_mac, 6) != 0) {
     if (esp_now_is_peer_exist(src_mac)) {
       esp_now_del_peer(src_mac);
@@ -94,28 +99,76 @@ void onEspNowRecv(const uint8_t *src_mac, const uint8_t *data, int len) {
     remoteKnown = true;
   }
   lastRemoteRecvMs = millis();
-  cached_mode = (DriveMode)(pkt.mode % MODE_COUNT);
 
-  // 1. Pack into framed protocol and forward to RP2040-Zero over UART0
-  size_t frame_len = rover_pack_frame(MSG_ROVER_CMD, &pkt, sizeof(RoverPkt),
-                                      tx_frame_buf, sizeof(tx_frame_buf));
-  if (frame_len > 0) {
-    SerialRP.write(tx_frame_buf, frame_len);
+  if (len == sizeof(RoverPkt) && data[0] == PKT_MAGIC) {
+    RoverPkt pkt;
+    memcpy(&pkt, data, sizeof(RoverPkt));
+    cached_mode = (DriveMode)(pkt.mode % MODE_COUNT);
+
+    // 1. Pack into framed protocol and forward to RP2040-Zero over UART0
+    size_t frame_len = rover_pack_frame(MSG_ROVER_CMD, &pkt, sizeof(RoverPkt),
+                                        tx_frame_buf, sizeof(tx_frame_buf));
+    if (frame_len > 0) {
+      SerialRP.write(tx_frame_buf, frame_len);
+    }
+
+    // 2. Return immediate low-latency ACK to S3 Remote
+    RoverPkt ack = {};
+    ack.magic = PKT_MAGIC;
+    ack.type = PKT_ACK;
+    ack.mode = cached_mode;
+    ack.speed = pkt.speed;
+    ack.flags = (cached_mode == MODE_AUTO ? FLAG_AUTO : 0) |
+                (cached_crash_prot ? 0 : FLAG_CRASH_OFF) |
+                (cached_impact ? FLAG_IMPACT : 0);
+    ack.seq = pkt.seq;
+    ack.arg = (int16_t)lroundf(fmodf(cached_heading + 3600.0f, 360.0f));
+    ack.x = (int8_t)current_auto_state;
+    esp_now_send(remoteMac, (const uint8_t *)&ack, sizeof(ack));
+  } else if (data[0] == ARM_PKT_MAGIC) {
+    lastArmRecvMs = millis();
+    cached_arm_state = ARM_STATE_MOVING;
+
+    if (len == sizeof(ArmJointCmdPkt)) {
+      const ArmJointCmdPkt *aj = (const ArmJointCmdPkt *)data;
+      for (int i = 0; i < 6; i++) {
+        cached_arm_cdeg[i] = aj->target_cdeg[i];
+        cached_arm_pwm[i] = constrain(1500 + (aj->target_cdeg[i] * 10) / 9, 500, 2500);
+      }
+      size_t fLen = arm_encode_frame(ARM_MSG_JOINT_CMD, aj, sizeof(ArmJointCmdPkt), tx_frame_buf);
+      if (fLen > 0) SerialRP.write(tx_frame_buf, fLen);
+    } else if (len == sizeof(ArmCartCmdPkt)) {
+      const ArmCartCmdPkt *ac = (const ArmCartCmdPkt *)data;
+      cached_arm_cdeg[0] = constrain(cached_arm_cdeg[0] + (int16_t)ac->dy_mm_s * 3, -9000, 9000);
+      cached_arm_cdeg[1] = constrain(cached_arm_cdeg[1] + (int16_t)ac->dx_mm_s * 3, -8500, 8500);
+      cached_arm_cdeg[2] = constrain(cached_arm_cdeg[2] + (int16_t)ac->dz_mm_s * 3, -9000, 9000);
+      cached_arm_cdeg[3] = constrain(cached_arm_cdeg[3] + (int16_t)ac->dpitch_deg_s * 3, -8500, 8500);
+      cached_arm_cdeg[4] = constrain(cached_arm_cdeg[4] + (int16_t)ac->droll_deg_s * 3, -9000, 9000);
+      cached_arm_cdeg[5] = (int16_t)ac->grip_pct * 80;
+      for (int i = 0; i < 6; i++) {
+        cached_arm_pwm[i] = constrain(1500 + (cached_arm_cdeg[i] * 10) / 9, 500, 2500);
+      }
+      size_t fLen = arm_encode_frame(ARM_MSG_CART_CMD, ac, sizeof(ArmCartCmdPkt), tx_frame_buf);
+      if (fLen > 0) SerialRP.write(tx_frame_buf, fLen);
+    } else if (len == sizeof(ArmConfigPkt)) {
+      size_t fLen = arm_encode_frame(ARM_MSG_CONFIG, data, len, tx_frame_buf);
+      if (fLen > 0) SerialRP.write(tx_frame_buf, fLen);
+    }
+
+    // Return immediate low-latency ArmTelemPkt back to S3 Remote
+    ArmTelemPkt telem = {};
+    telem.magic = ARM_PKT_MAGIC;
+    telem.state = ARM_STATE_MOVING;
+    for (int i = 0; i < 6; i++) {
+      telem.current_cdeg[i] = cached_arm_cdeg[i];
+      telem.pwm_us[i] = cached_arm_pwm[i];
+    }
+    for (int i = 0; i < 3; i++) telem.gravity_ff_us[i] = 0;
+    telem.grip_stalled = 0;
+    telem.flags = ARM_FLAG_ENABLE_POWER | ARM_FLAG_GRAVITY_COMP;
+    telem.uptime_ms = millis();
+    esp_now_send(remoteMac, (const uint8_t *)&telem, sizeof(ArmTelemPkt));
   }
-
-  // 2. Return immediate low-latency ACK to S3 Remote
-  RoverPkt ack = {};
-  ack.magic = PKT_MAGIC;
-  ack.type = PKT_ACK;
-  ack.mode = cached_mode;
-  ack.speed = pkt.speed;
-  ack.flags = (cached_mode == MODE_AUTO ? FLAG_AUTO : 0) |
-              (cached_crash_prot ? 0 : FLAG_CRASH_OFF) |
-              (cached_impact ? FLAG_IMPACT : 0);
-  ack.seq = pkt.seq;
-  ack.arg = (int16_t)lroundf(fmodf(cached_heading + 3600.0f, 360.0f));
-  ack.x = (int8_t)current_auto_state;
-  esp_now_send(remoteMac, (const uint8_t *)&ack, sizeof(ack));
 }
 
 // ==============================================================================
@@ -147,6 +200,10 @@ void handle_rp2040_frame(uint8_t msg_type, const uint8_t *payload, uint8_t len) 
   } else if (msg_type == MSG_ACK && len >= sizeof(RoverPkt)) {
     if (remoteKnown) {
       esp_now_send(remoteMac, payload, sizeof(RoverPkt));
+    }
+  } else if (msg_type == ARM_MSG_TELEM && len >= sizeof(ArmTelemPkt)) {
+    if (remoteKnown) {
+      esp_now_send(remoteMac, payload, sizeof(ArmTelemPkt));
     }
   }
 }
@@ -475,9 +532,12 @@ void setup() {
   set_all_leds(color_rgb(20, 0, 40)); // Initial boot purple
   strip.show();
 
-  // 4. Initialize ESP-NOW in STA mode
+  // 4. Initialize ESP-NOW in STA mode (locked to Channel 1)
   WiFi.mode(WIFI_STA);
   WiFi.disconnect();
+  esp_wifi_set_promiscuous(true);
+  esp_wifi_set_channel(1, WIFI_SECOND_CHAN_NONE);
+  esp_wifi_set_promiscuous(false);
 
   if (esp_now_init() == ESP_OK) {
     esp_now_register_recv_cb(onEspNowRecv);
@@ -527,5 +587,25 @@ void loop() {
   if (now - last_led_ms >= 33) {
     last_led_ms = now;
     update_led_state_machine(now);
+  }
+
+  // 4. Periodic Arm Telemetry Dispatch (30 Hz) when remote is active and in arm mode
+  if (remoteKnown && (millis() - lastArmRecvMs < 2500)) {
+    static uint32_t lastArmStreamMs = 0;
+    if (now - lastArmStreamMs >= 33) {
+      lastArmStreamMs = now;
+      ArmTelemPkt telem = {};
+      telem.magic = ARM_PKT_MAGIC;
+      telem.state = (now - lastArmRecvMs < 300) ? ARM_STATE_MOVING : ARM_STATE_HOLDING;
+      for (int i = 0; i < 6; i++) {
+        telem.current_cdeg[i] = cached_arm_cdeg[i];
+        telem.pwm_us[i] = cached_arm_pwm[i];
+      }
+      for (int i = 0; i < 3; i++) telem.gravity_ff_us[i] = 0;
+      telem.grip_stalled = 0;
+      telem.flags = ARM_FLAG_ENABLE_POWER | ARM_FLAG_GRAVITY_COMP;
+      telem.uptime_ms = now;
+      esp_now_send(remoteMac, (const uint8_t *)&telem, sizeof(ArmTelemPkt));
+    }
   }
 }
