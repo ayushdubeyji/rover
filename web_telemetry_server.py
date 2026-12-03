@@ -18,6 +18,7 @@ from typing import Set, Dict, Any
 
 import uvicorn
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -58,7 +59,13 @@ except ImportError:
 except Exception as e:
     print(f"[SENTRY] Notice: Sentry init exception: {e}")
 
-app = FastAPI(title="Mecanum Robot Telemetry Hub")
+app = FastAPI(title="Aether ROS2 Unified Fleet & Mecanum Telemetry Hub")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 AUTO_STATES = {
     0: ("CLEAR CRUISE", "Full corridor clear cruise", "#00ff88"),
@@ -885,6 +892,22 @@ async def get_index():
 async def get_telemetry_snapshot():
     return JSONResponse(latest_telemetry)
 
+
+@app.get("/api/fleet/config")
+async def get_fleet_config():
+    return JSONResponse(
+        {
+            "ok": True,
+            "role": "mecanum",
+            "unified": True,
+            "models": {
+                "rover2wd": "/static/rover2wd_model.glb",
+                "mecanum": "/static/rover_model.glb",
+            },
+            "default_2wd_port": 8080,
+        }
+    )
+
 @app.get("/boost")
 @app.get("/boost/boost")
 async def get_boost_dashboard():
@@ -1024,6 +1047,16 @@ async def websocket_telemetry_endpoint(websocket: WebSocket):
                         ros_node_bridge.pub_mode.publish(m_msg)
                     latest_telemetry["mode"] = mode_val
                     latest_telemetry["mode_name"] = MODE_NAMES.get(mode_val, "Custom")
+
+                elif msg_type == "estop":
+                    send_rover_drive_packet(0.0, 0.0, 0.0, 0, 0, 0)
+                    if ros_node_bridge and rclpy:
+                        cmd_msg = Twist()
+                        ros_node_bridge.pub_teleop.publish(cmd_msg)
+                        if hasattr(ros_node_bridge, 'pub_cmd_vel'):
+                            ros_node_bridge.pub_cmd_vel.publish(cmd_msg)
+                    latest_telemetry["mode"] = 0
+                    latest_telemetry["mode_name"] = MODE_NAMES.get(0, "Normal")
 
                 elif msg_type == "pan_tilt":
                     pan_val = float(data.get("pan", 1500.0))
