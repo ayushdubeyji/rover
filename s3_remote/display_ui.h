@@ -15,7 +15,7 @@ enum ControlSource { CTRL_JOYSTICK = 0, CTRL_AIR_REMOTE };
 enum UiView {
   VIEW_ATTITUDE = 0, VIEW_MAP, VIEW_SENSORS, VIEW_DRIVE, // Mecanum Rover views
   VIEW_ARM_3D, VIEW_ARM_JOINTS, VIEW_ARM_CONTROL,         // Arm views
-  VIEW_R2WD_MAP, VIEW_R2WD_DRIVE, VIEW_R2WD_RADAR,        // 2WD Rover views
+  VIEW_R2WD_MAP, VIEW_R2WD_SERVER_MAP, VIEW_R2WD_DRIVE, VIEW_R2WD_RADAR, // 2WD Rover views
   VIEW_COUNT
 };
 
@@ -154,6 +154,22 @@ struct RemoteTelemetry {
   bool r2wdTof3dView = true;             // Default ToF radar to Tim's 3D 64-ray perspective view
   float r2wdTofAzDeg = -40.0f;
   float r2wdTofElDeg = 22.0f;
+
+  // Auto-downloaded 2D/3D Server Map (64x64 2-bit packed from /api/s3_map)
+  bool srvWifiConnected = false;
+  bool srvMapValid = false;
+  uint32_t srvMapUpdatedMs = 0;
+  int16_t srvOriginXmm = -4000;
+  int16_t srvOriginYmm = -4000;
+  uint16_t srvResMm = 125;
+  int16_t srvRoverXmm = 0;
+  int16_t srvRoverYmm = 0;
+  int16_t srvRoverYawCdeg = 0;
+  uint16_t srvSurfels = 0;
+  uint16_t srvFreeCells = 0;
+  uint16_t srvOccCells = 0;
+  uint8_t srvMapBits[1024] = {0};
+  char srvIpStr[20] = "192.168.0.106";
 };
 
 struct SensorDot {
@@ -238,6 +254,7 @@ private:
   void drawArmJoints(const RemoteTelemetry &tm);
   void drawArmControl(const RemoteTelemetry &tm);
   void draw2wdMap(const RemoteTelemetry &tm);
+  void draw2wdServerMap(const RemoteTelemetry &tm);
   void draw2wdDrive(const RemoteTelemetry &tm);
   void draw2wdTof3dRays(const RemoteTelemetry &tm, int vx, int vy, int vw, int vh);
   void draw2wdRadar(const RemoteTelemetry &tm);

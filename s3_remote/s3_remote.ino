@@ -1,5 +1,7 @@
 #include <Arduino.h>
 #include <WiFi.h>
+#include <WiFiUdp.h>
+#include <HTTPClient.h>
 #include <esp_now.h>
 #include <esp_wifi.h>
 #include <ArduinoOTA.h>
@@ -7,6 +9,7 @@
 #include <soc/gpio_struct.h>
 #include <driver/gpio.h>
 #include "pin_defs.h"
+#include "secrets.h"
 #include "rover_proto.h"
 #include "rover2wd_proto.h"
 #include "arm_link.h"
@@ -357,8 +360,10 @@ void IRAM_ATTR onDtISR() {
 }
 
 // ---------------- ESP-NOW Callbacks & Loop-Context RX Consumer ----------------
+volatile bool g_s3_wifi_active = false;
+
 void setWifiChannelSafe(uint8_t ch, unsigned long now) {
-  if (ch < 1 || ch > 14) return;
+  if (ch < 1 || ch > 14 || g_s3_wifi_active) return;
   if (currentWifiCh != ch) {
     if (esp_wifi_set_channel(ch, WIFI_SECOND_CHAN_NONE) != ESP_OK) {
       esp_wifi_set_promiscuous(true);
@@ -1186,6 +1191,150 @@ void setup() {
   ArduinoOTA.setHostname("S3-Mecanum-Remote");
   ArduinoOTA.begin();
 
+  // Launch Core 0 non-blocking Wi-Fi + ROS2 Server Map Auto-Download Task
+  xTaskCreatePinnedToCore(
+    [](void*) {
+      struct __attribute__((packed)) S3MapHdr {
+        char magic[4];
+        uint16_t w;
+        uint16_t h;
+        int16_t origin_x_mm;
+        int16_t origin_y_mm;
+        uint16_t res_mm;
+        int16_t rover_x_mm;
+        int16_t rover_y_mm;
+        int16_t rover_yaw_cdeg;
+        uint16_t surfels;
+        uint16_t free_cells;
+        uint16_t occ_cells;
+        uint16_t flags;
+      };
+      static uint8_t rxBuf[28 + 1024];
+      WiFiUDP udp;
+      HTTPClient http;
+      String srvIp = S3_SERVER_FALLBACK;
+      bool wifiTrying = false;
+      uint32_t wifiTryStart = 0;
+      uint32_t lastWifiRetry = 0;
+      uint32_t lastDiscoverMs = 0;
+      uint32_t lastFetchMs = 0;
+
+      vTaskDelay(pdMS_TO_TICKS(1000));
+      WiFi.setTxPower(WIFI_POWER_11dBm);
+      wifiTrying = true;
+      g_s3_wifi_active = true;
+      wifiTryStart = millis();
+      WiFi.begin(S3_WIFI_SSID, S3_WIFI_PASS);
+      Serial.printf("[MAP-SYNC] Auto-connecting Wi-Fi '%s' for PC map sync...\n", S3_WIFI_SSID);
+
+      for (;;) {
+        const uint32_t nowMs = millis();
+        const bool connected = (WiFi.status() == WL_CONNECTED);
+        telemetry.srvWifiConnected = connected;
+
+        if (connected) {
+          g_s3_wifi_active = true;
+          wifiTrying = false;
+          currentWifiCh = (uint8_t)WiFi.channel();
+          telemetry.r2wdWifiCh = currentWifiCh;
+
+          if (lastDiscoverMs == 0 || (nowMs - lastDiscoverMs) >= 15000UL) {
+            lastDiscoverMs = nowMs;
+            if (udp.begin(0)) {
+              IPAddress bcast = (~WiFi.subnetMask()) | WiFi.localIP();
+              udp.beginPacket(bcast, S3_DISCOVERY_PORT);
+              udp.print("ROVER2WD_DISCOVER");
+              udp.endPacket();
+              const uint32_t waitEnd = millis() + 280UL;
+              while ((int32_t)(waitEnd - millis()) > 0) {
+                int plen = udp.parsePacket();
+                if (plen > 20 && plen < 512) {
+                  char jbuf[512];
+                  int n = udp.read((uint8_t*)jbuf, sizeof(jbuf) - 1);
+                  jbuf[n] = '\0';
+                  if (strstr(jbuf, "rover2wd_dashboard") != nullptr) {
+                    srvIp = udp.remoteIP().toString();
+                    snprintf(telemetry.srvIpStr, sizeof(telemetry.srvIpStr), "%s", srvIp.c_str());
+                    break;
+                  }
+                }
+                vTaskDelay(pdMS_TO_TICKS(10));
+              }
+              udp.stop();
+            }
+          }
+
+          const uint32_t intervalMs = (ui.view == VIEW_R2WD_SERVER_MAP) ? 1000UL : 3000UL;
+          if ((nowMs - lastFetchMs) >= intervalMs) {
+            lastFetchMs = nowMs;
+            String url = "http://" + srvIp + ":" + String(S3_SERVER_PORT) + "/api/s3_map";
+            http.setTimeout(1200);
+            if (http.begin(url)) {
+              int code = http.GET();
+              if (code == HTTP_CODE_OK && http.getSize() == (int)sizeof(rxBuf)) {
+                WiFiClient *stream = http.getStreamPtr();
+                size_t got = 0;
+                uint32_t rdStart = millis();
+                while (got < sizeof(rxBuf) && (millis() - rdStart) < 800UL) {
+                  int avail = stream->available();
+                  if (avail > 0) {
+                    int chunk = stream->readBytes(rxBuf + got, min((size_t)avail, sizeof(rxBuf) - got));
+                    if (chunk > 0) got += (size_t)chunk;
+                  } else {
+                    vTaskDelay(pdMS_TO_TICKS(5));
+                  }
+                }
+                if (got == sizeof(rxBuf) && memcmp(rxBuf, "S3MP", 4) == 0) {
+                  S3MapHdr hdr;
+                  memcpy(&hdr, rxBuf, sizeof(hdr));
+                  memcpy(telemetry.srvMapBits, rxBuf + sizeof(S3MapHdr), 1024);
+                  telemetry.srvOriginXmm = hdr.origin_x_mm;
+                  telemetry.srvOriginYmm = hdr.origin_y_mm;
+                  telemetry.srvResMm = hdr.res_mm;
+                  telemetry.srvRoverXmm = hdr.rover_x_mm;
+                  telemetry.srvRoverYmm = hdr.rover_y_mm;
+                  telemetry.srvRoverYawCdeg = hdr.rover_yaw_cdeg;
+                  telemetry.srvSurfels = hdr.surfels;
+                  telemetry.srvFreeCells = hdr.free_cells;
+                  telemetry.srvOccCells = hdr.occ_cells;
+                  telemetry.srvMapUpdatedMs = millis();
+                  telemetry.srvMapValid = true;
+                  snprintf(telemetry.srvIpStr, sizeof(telemetry.srvIpStr), "%s", srvIp.c_str());
+                }
+              }
+              http.end();
+            }
+          }
+        } else if (wifiTrying) {
+          if ((nowMs - wifiTryStart) >= 7500UL) {
+            wifiTrying = false;
+            lastWifiRetry = nowMs;
+            WiFi.disconnect(false);
+            g_s3_wifi_active = false;
+            setWifiChannelSafe(1, nowMs);
+            Serial.println("[MAP-SYNC] Wi-Fi 'Ayush' absent -> parked on ESP-NOW Ch 1");
+          }
+        } else {
+          g_s3_wifi_active = false;
+          if (!telemetry.r2wdLinked && (nowMs - lastWifiRetry) >= 25000UL) {
+            wifiTrying = true;
+            g_s3_wifi_active = true;
+            wifiTryStart = nowMs;
+            lastWifiRetry = nowMs;
+            WiFi.begin(S3_WIFI_SSID, S3_WIFI_PASS);
+          }
+        }
+        vTaskDelay(pdMS_TO_TICKS(150));
+      }
+    },
+    "s3_map_sync",
+    8192,
+    nullptr,
+    1,
+    nullptr,
+    0
+  );
+
   // Calibrate Joystick Center
   calibrateJoystick();
 
@@ -1217,7 +1366,7 @@ void loop() {
     telemetry.r2wdLinked = false;
   }
   if (telemetry.devMode == DEV_ROVER2WD) {
-    if (telemetry.r2wdLinked) {
+    if (telemetry.r2wdLinked || g_s3_wifi_active) {
       r2wdHopCh = currentWifiCh;
       last2wdChanHop = now;
     } else if (now > 3500) {

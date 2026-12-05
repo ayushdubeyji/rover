@@ -26,12 +26,15 @@ static const char *AUTO_STATE_WORDS[12] = {
 static const char *AIR_AXIS_NAMES[6] = {"Std (P/R)", "Swap (R/P)", "Inv Pitch", "Inv Roll", "Inv Both", "Swap Inv"};
 static const char *DEV_NAMES[DEV_COUNT] = {"MECANUM", "ARM 6-DOF", "2WD ROVER"};
 static const char *R2WD_MODE_NAMES[4] = {"MANUAL", "S-CURVE", "EYES-CLS", "AUTO-NAV"};
-static const uint8_t R2WD_MODE_CYCLE[5] = {R2WD_MODE_MANUAL, R2WD_MODE_SCURVE, R2WD_MODE_SEMI_AUTO, R2WD_MODE_ROS2_NAV, R2WD_MODE_TABLE};
+static const uint8_t R2WD_MODE_CYCLE[6] = {
+  R2WD_MODE_MANUAL, R2WD_MODE_SCURVE, R2WD_MODE_AUTO_MAP,
+  R2WD_MODE_SEMI_AUTO, R2WD_MODE_ROS2_NAV, R2WD_MODE_TABLE
+};
 
 static uint8_t r2wdModeStep(uint8_t mode, int dir) {
   int idx = 0;
-  for (int i = 0; i < 5; i++) if (R2WD_MODE_CYCLE[i] == mode) idx = i;
-  idx = (idx + (dir > 0 ? 1 : 4)) % 5;
+  for (int i = 0; i < 6; i++) if (R2WD_MODE_CYCLE[i] == mode) idx = i;
+  idx = (idx + (dir > 0 ? 1 : 5)) % 6;
   return R2WD_MODE_CYCLE[idx];
 }
 static const char *ARM_CTRL_NAMES[4] = {"Joint Jog", "Cartesian", "Air Tilt", "Presets"};
@@ -49,6 +52,7 @@ static uint16_t r2wdRangeCol(uint16_t mm) {
 
 static const char *r2wdModeLabel(uint8_t mode) {
   if (mode == R2WD_MODE_TABLE) return "TABLE";
+  if (mode == R2WD_MODE_AUTO_MAP) return "AUTO MAP";
   return (mode < 4) ? R2WD_MODE_NAMES[mode] : (mode == R2WD_MODE_ESTOP ? "E-STOP" : "BENCH");
 }
 
@@ -939,6 +943,97 @@ void DisplayUI::draw2wdMap(const RemoteTelemetry &tm) {
   canvas->print("ENC SW:8x8 GRID | JOY:MODE | IO7:STOP");
 }
 
+void DisplayUI::draw2wdServerMap(const RemoteTelemetry &tm) {
+  drawHeader(tm, "PC 2D/3D MAP");
+  const int mx = 4, my = 16, mw = 128, mh = 128;
+  canvas->fillRect(mx, my, mw, mh, C_BG);
+  canvas->drawRect(mx - 1, my - 1, mw + 2, mh + 2, C_BORDER);
+
+  if (tm.srvMapValid) {
+    for (int r = 0; r < 64; r++) {
+      int py = my + (63 - r) * 2;
+      int rowOff = r * 64;
+      for (int c = 0; c < 64; c++) {
+        int idx = rowOff + c;
+        uint8_t v = (tm.srvMapBits[idx >> 2] >> ((idx & 3) * 2)) & 0x03;
+        if (v == 0) continue;
+        uint16_t col = (v == 2) ? C_CYAN : ((v == 3) ? C_YELLOW : 0x1145);
+        canvas->fillRect(mx + c * 2, py, 2, 2, col);
+      }
+    }
+
+    float resMm = (tm.srvResMm > 0) ? (float)tm.srvResMm : 125.0f;
+    float gx = ((float)tm.srvRoverXmm - (float)tm.srvOriginXmm) / resMm;
+    float gy = ((float)tm.srvRoverYmm - (float)tm.srvOriginYmm) / resMm;
+    if (gx >= 1.0f && gx <= 62.0f && gy >= 1.0f && gy <= 62.0f) {
+      int ru = mx + (int)lroundf(gx * 2.0f);
+      int rv = my + (int)lroundf((63.0f - gy) * 2.0f);
+      float yaw = (float)tm.srvRoverYawCdeg * ((float)M_PI / 18000.0f);
+      float du = cosf(yaw), dv = -sinf(yaw);
+      float nu = -dv, nv = du;
+      uint16_t pCol = tm.r2wdEStop ? C_RED : C_GREEN;
+      canvas->fillTriangle(
+        ru + (int)lroundf(du * 6.0f), rv + (int)lroundf(dv * 6.0f),
+        ru + (int)lroundf(-du * 4.0f - nu * 4.0f), rv + (int)lroundf(-dv * 4.0f - nv * 4.0f),
+        ru + (int)lroundf(-du * 4.0f + nu * 4.0f), rv + (int)lroundf(-dv * 4.0f + nv * 4.0f),
+        pCol
+      );
+    }
+  } else {
+    canvas->setTextSize(1);
+    canvas->setTextColor(tm.srvWifiConnected ? C_YELLOW : C_ORANGE);
+    canvas->setCursor(mx + 14, my + 54);
+    canvas->print(tm.srvWifiConnected ? "SYNCING SERVER..." : "WAIT WIFI Ayush");
+  }
+
+  const int rx = 136;
+  uint16_t mCol = tm.r2wdEStop ? C_RED : (tm.r2wdMode == R2WD_MODE_AUTO_MAP ? C_CYAN : C_YELLOW);
+  canvas->fillRoundRect(rx, 17, 100, 15, 3, tm.r2wdEStop ? 0x4800 : C_CARD);
+  canvas->drawRoundRect(rx, 17, 100, 15, 3, mCol);
+  canvas->setTextSize(1);
+  canvas->setTextColor(mCol);
+  canvas->setCursor(rx + 6, 21);
+  canvas->print(tm.r2wdEStop ? "E-STOP" : r2wdModeLabel(tm.r2wdMode));
+
+  canvas->setCursor(rx, 36);
+  canvas->setTextColor(tm.srvWifiConnected ? C_GREEN : C_YELLOW);
+  canvas->print(tm.srvWifiConnected ? "WIFI:Ayush OK" : "WIFI:CONNECT");
+
+  canvas->setTextColor(C_CYAN);
+  canvas->setCursor(rx, 48);
+  canvas->printf("SRV:%s", tm.srvIpStr);
+
+  uint32_t ageS = tm.srvMapValid ? ((millis() - tm.srvMapUpdatedMs) / 1000u) : 999u;
+  canvas->setCursor(rx, 60);
+  canvas->setTextColor((tm.srvMapValid && ageS <= 5u) ? C_GREEN : C_ORANGE);
+  if (tm.srvMapValid) canvas->printf("SYNC: %lus ago", (unsigned long)ageS);
+  else canvas->print("SYNC: WAIT...");
+
+  canvas->setTextColor(C_CYAN);
+  canvas->setCursor(rx, 74);
+  canvas->printf("3D SQ : %u", (unsigned)tm.srvSurfels);
+
+  canvas->setTextColor(C_GREEN);
+  canvas->setCursor(rx, 86);
+  canvas->printf("FREE  : %u", (unsigned)tm.srvFreeCells);
+
+  canvas->setTextColor(C_ORANGE);
+  canvas->setCursor(rx, 98);
+  canvas->printf("WALLS : %u", (unsigned)tm.srvOccCells);
+
+  canvas->setTextColor(C_TEXT);
+  canvas->setCursor(rx, 110);
+  canvas->printf("GRID  : %umm", (unsigned)tm.srvResMm);
+
+  canvas->setTextColor(C_YELLOW);
+  canvas->setCursor(rx, 122);
+  canvas->printf("X:%+.1f Y:%+.1f", tm.srvRoverXmm / 1000.0f, tm.srvRoverYmm / 1000.0f);
+
+  canvas->setTextColor(C_MUTED);
+  canvas->setCursor(4, 146);
+  canvas->print("JOY:MODE | IO7:STOP | ENC SW:DRIVE");
+}
+
 void DisplayUI::draw2wdDrive(const RemoteTelemetry &tm) {
   drawHeader(tm, "2WD AIR/DRIVE");
   const int cx = 64, cy = 76;
@@ -1736,10 +1831,11 @@ void DisplayUI::render(const RemoteTelemetry &tm) {
     }
   } else if (tm.devMode == DEV_ROVER2WD) {
     switch (view) {
-      case VIEW_R2WD_MAP:   draw2wdMap(tm); break;
-      case VIEW_R2WD_DRIVE: draw2wdDrive(tm); break;
-      case VIEW_R2WD_RADAR: draw2wdRadar(tm); break;
-      default:              draw2wdMap(tm); break;
+      case VIEW_R2WD_MAP:        draw2wdMap(tm); break;
+      case VIEW_R2WD_SERVER_MAP: draw2wdServerMap(tm); break;
+      case VIEW_R2WD_DRIVE:      draw2wdDrive(tm); break;
+      case VIEW_R2WD_RADAR:      draw2wdRadar(tm); break;
+      default:                   draw2wdMap(tm); break;
     }
   } else {
     switch (view) {
