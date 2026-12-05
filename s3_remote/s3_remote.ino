@@ -1214,23 +1214,31 @@ void setup() {
       HTTPClient http;
       String srvIp = S3_SERVER_FALLBACK;
       bool wifiTrying = false;
+      bool bgOneShotDone = false;
       uint32_t wifiTryStart = 0;
-      uint32_t lastWifiRetry = 0;
       uint32_t lastDiscoverMs = 0;
       uint32_t lastFetchMs = 0;
 
-      vTaskDelay(pdMS_TO_TICKS(1000));
-      WiFi.setTxPower(WIFI_POWER_11dBm);
-      wifiTrying = true;
-      g_s3_wifi_active = true;
-      wifiTryStart = millis();
-      WiFi.begin(S3_WIFI_SSID, S3_WIFI_PASS);
-      Serial.printf("[MAP-SYNC] Auto-connecting Wi-Fi '%s' for PC map sync...\n", S3_WIFI_SSID);
-
       for (;;) {
         const uint32_t nowMs = millis();
+        const bool onServerMap = (ui.view == VIEW_R2WD_SERVER_MAP);
+        const bool allowBgPull = (!bgOneShotDone && !telemetry.srvMapValid &&
+                                  !telemetry.r2wdLinked && nowMs >= 8000UL);
+        const bool wantWifi = onServerMap || allowBgPull;
         const bool connected = (WiFi.status() == WL_CONNECTED);
-        telemetry.srvWifiConnected = connected;
+        telemetry.srvWifiConnected = connected && wantWifi;
+
+        if (!wantWifi) {
+          if (wifiTrying || connected || g_s3_wifi_active) {
+            wifiTrying = false;
+            WiFi.disconnect(false);
+            g_s3_wifi_active = false;
+            setWifiChannelSafe(1, nowMs);
+            Serial.println("[MAP-SYNC] Wi-Fi OFF -> returned to ESP-NOW Ch 1");
+          }
+          vTaskDelay(pdMS_TO_TICKS(150));
+          continue;
+        }
 
         if (connected) {
           g_s3_wifi_active = true;
@@ -1264,7 +1272,7 @@ void setup() {
             }
           }
 
-          const uint32_t intervalMs = (ui.view == VIEW_R2WD_SERVER_MAP) ? 1000UL : 3000UL;
+          const uint32_t intervalMs = onServerMap ? 1000UL : 3000UL;
           if ((nowMs - lastFetchMs) >= intervalMs) {
             lastFetchMs = nowMs;
             String url = "http://" + srvIp + ":" + String(S3_SERVER_PORT) + "/api/s3_map";
@@ -1305,24 +1313,29 @@ void setup() {
               http.end();
             }
           }
-        } else if (wifiTrying) {
-          if ((nowMs - wifiTryStart) >= 7500UL) {
-            wifiTrying = false;
-            lastWifiRetry = nowMs;
+          if (!onServerMap && telemetry.srvMapValid) {
+            bgOneShotDone = true;
             WiFi.disconnect(false);
             g_s3_wifi_active = false;
             setWifiChannelSafe(1, nowMs);
-            Serial.println("[MAP-SYNC] Wi-Fi 'Ayush' absent -> parked on ESP-NOW Ch 1");
+            Serial.println("[MAP-SYNC] One-shot map synced -> returned to ESP-NOW Ch 1");
+          }
+        } else if (wifiTrying) {
+          if ((nowMs - wifiTryStart) >= 6500UL) {
+            wifiTrying = false;
+            if (!onServerMap) bgOneShotDone = true;
+            WiFi.disconnect(false);
+            g_s3_wifi_active = false;
+            setWifiChannelSafe(1, nowMs);
+            Serial.println("[MAP-SYNC] Wi-Fi 'Ayush' unavailable -> parked on ESP-NOW Ch 1");
           }
         } else {
-          g_s3_wifi_active = false;
-          if (!telemetry.r2wdLinked && (nowMs - lastWifiRetry) >= 25000UL) {
-            wifiTrying = true;
-            g_s3_wifi_active = true;
-            wifiTryStart = nowMs;
-            lastWifiRetry = nowMs;
-            WiFi.begin(S3_WIFI_SSID, S3_WIFI_PASS);
-          }
+          wifiTrying = true;
+          g_s3_wifi_active = true;
+          wifiTryStart = nowMs;
+          WiFi.setTxPower(WIFI_POWER_11dBm);
+          WiFi.begin(S3_WIFI_SSID, S3_WIFI_PASS);
+          Serial.printf("[MAP-SYNC] Connecting Wi-Fi '%s' for PC map sync...\n", S3_WIFI_SSID);
         }
         vTaskDelay(pdMS_TO_TICKS(150));
       }
@@ -1369,8 +1382,8 @@ void loop() {
     if (telemetry.r2wdLinked || g_s3_wifi_active) {
       r2wdHopCh = currentWifiCh;
       last2wdChanHop = now;
-    } else if (now > 3500) {
-      unsigned long hopInterval = (r2wdHopCh == 1) ? 2000UL : 220UL;
+    } else if (now > 1500) {
+      unsigned long hopInterval = (r2wdHopCh == 1) ? 800UL : 120UL;
       if ((now - last2wdChanHop >= hopInterval) && (now - last2wdTxTime >= 15UL)) {
         last2wdChanHop = now;
         r2wdHopCh = (r2wdHopCh % 13) + 1;
