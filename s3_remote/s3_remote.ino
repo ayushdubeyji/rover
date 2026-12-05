@@ -656,6 +656,7 @@ void sendPacket(uint8_t type, int8_t x, int8_t y, int8_t z, int16_t arg, uint8_t
 uint8_t r2wdEffMode(int16_t thrPm, int16_t strPm) {
   if (telemetry.r2wdEStop) return R2WD_MODE_ESTOP;
   const bool isAutoMode = (telemetry.r2wdMode == R2WD_MODE_SCURVE ||
+                           telemetry.r2wdMode == R2WD_MODE_AUTO_MAP ||
                            telemetry.r2wdMode == R2WD_MODE_ROS2_NAV ||
                            telemetry.r2wdMode == R2WD_MODE_TABLE);
   if (isAutoMode && !ui.inMenu && !telemetry.isBrake &&
@@ -845,7 +846,7 @@ void loadPreferences() {
     telemetry.armClawMode = prefs.getUChar("acmod", 1);
     telemetry.armClawStrokeMs = prefs.getUShort("acstr", 480);
     telemetry.r2wdMode = firstR2wdV2Migr ? R2WD_MODE_MANUAL : prefs.getUChar("r2mod", R2WD_MODE_MANUAL);
-    if (telemetry.r2wdMode > R2WD_MODE_ROS2_NAV && telemetry.r2wdMode != R2WD_MODE_TABLE) telemetry.r2wdMode = R2WD_MODE_MANUAL;
+    if (telemetry.r2wdMode > R2WD_MODE_AUTO_MAP || telemetry.r2wdMode == R2WD_MODE_BENCH) telemetry.r2wdMode = R2WD_MODE_MANUAL;
     uint8_t loadedPwm = prefs.getUChar("r2pwm", 85);
     if (firstR2wdV4Migr && loadedPwm <= 72) loadedPwm = 85;
     telemetry.r2wdMaxPwmPct = constrain(loadedPwm, (uint8_t)15, (uint8_t)95);
@@ -1836,10 +1837,14 @@ void loop() {
       } else if (telemetry.devMode == DEV_ROVER2WD) {
         telemetry.r2wdEStop = false;
         telemetry.r2wdReturnHome = false;
-        telemetry.r2wdMode = (telemetry.r2wdMode == R2WD_MODE_ROS2_NAV) ? R2WD_MODE_TABLE
-                           : (telemetry.r2wdMode == R2WD_MODE_TABLE) ? R2WD_MODE_MANUAL
-                           : (telemetry.r2wdMode == R2WD_MODE_BENCH) ? R2WD_MODE_MANUAL
-                           : (telemetry.r2wdMode + 1);
+        switch (telemetry.r2wdMode) {
+          case R2WD_MODE_MANUAL:    telemetry.r2wdMode = R2WD_MODE_SCURVE; break;
+          case R2WD_MODE_SCURVE:    telemetry.r2wdMode = R2WD_MODE_AUTO_MAP; break;
+          case R2WD_MODE_AUTO_MAP:  telemetry.r2wdMode = R2WD_MODE_SEMI_AUTO; break;
+          case R2WD_MODE_SEMI_AUTO: telemetry.r2wdMode = R2WD_MODE_ROS2_NAV; break;
+          case R2WD_MODE_ROS2_NAV:  telemetry.r2wdMode = R2WD_MODE_TABLE; break;
+          default:                  telemetry.r2wdMode = R2WD_MODE_MANUAL; break;
+        }
         r2wdModeAuthoritativeUntil = now + 1200;
         if (!telemetry.r2wdLinked) r2wdLocalModePending = true;
         haptics.play(FX_MODE_SWITCH);
@@ -2291,6 +2296,7 @@ void loop() {
     uint8_t effMode = r2wdEffMode(thrPm, strPm);
     if (!telemetry.r2wdEStop && effMode == R2WD_MODE_MANUAL &&
         (telemetry.r2wdMode == R2WD_MODE_SCURVE ||
+         telemetry.r2wdMode == R2WD_MODE_AUTO_MAP ||
          telemetry.r2wdMode == R2WD_MODE_ROS2_NAV ||
          telemetry.r2wdMode == R2WD_MODE_TABLE)) {
       telemetry.r2wdMode = R2WD_MODE_MANUAL;
@@ -2303,9 +2309,9 @@ void loop() {
                     s3Flags != prev2wdFlags || effMode != prev2wdMode || txPwm != prev2wdTxPwm);
     bool chSettled = (now - lastChanSwitchMs >= 25UL);
     bool preHopQuiet = false;
-    if (!telemetry.r2wdLinked && now > 3500) {
-      unsigned long hopInterval = (r2wdHopCh == 1) ? 2000UL : 220UL;
-      if (now - last2wdChanHop >= hopInterval - 18UL) preHopQuiet = true;
+    if (!telemetry.r2wdLinked && now > 1500) {
+      unsigned long hopInterval = (r2wdHopCh == 1) ? 800UL : 120UL;
+      if ((now - last2wdChanHop >= hopInterval) && (hopInterval >= 18UL) && (now - last2wdChanHop >= hopInterval - 18UL)) preHopQuiet = true;
     }
     unsigned long baseInterval = telemetry.r2wdLinked ? 20UL : 100UL;
     if (chSettled && !preHopQuiet &&

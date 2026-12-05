@@ -862,7 +862,8 @@ void DisplayUI::draw2wdMap(const RemoteTelemetry &tm) {
 
   // Right Telemetry Summary Column
   const int rx = 154;
-  uint16_t mCol = tm.r2wdEStop ? C_RED : (tm.r2wdMode == R2WD_MODE_SEMI_AUTO ? C_CYAN : C_YELLOW);
+  uint16_t mCol = tm.r2wdEStop ? C_RED
+                : ((tm.r2wdMode == R2WD_MODE_AUTO_MAP || tm.r2wdMode == R2WD_MODE_SEMI_AUTO) ? C_CYAN : C_YELLOW);
   canvas->fillRoundRect(rx, 17, 82, 15, 3, tm.r2wdEStop ? 0x4800 : C_CARD);
   canvas->drawRoundRect(rx, 17, 82, 15, 3, mCol);
   canvas->setTextSize(1);
@@ -1209,8 +1210,12 @@ void DisplayUI::draw2wdDrive(const RemoteTelemetry &tm) {
   } else {
     canvas->fillRoundRect(6, 120, 228, 18, 3, 0x0240);
     canvas->drawRoundRect(6, 120, 228, 18, 3, C_CYAN);
-    canvas->setTextColor(C_CYAN); canvas->setCursor(tm.r2wdMode == R2WD_MODE_TABLE ? 46 : 32, 125);
-    canvas->print(tm.r2wdMode == R2WD_MODE_TABLE ? "TABLE CLIFF GUARD AUTO" : (tm.r2wdMode == R2WD_MODE_SEMI_AUTO ? "EYES-CLOSED AUTO ASSIST" : "JOYSTICK LIVE | IO8:BOOST"));
+    canvas->setTextColor(C_CYAN);
+    canvas->setCursor((tm.r2wdMode == R2WD_MODE_TABLE || tm.r2wdMode == R2WD_MODE_AUTO_MAP) ? 40 : 32, 125);
+    canvas->print(tm.r2wdMode == R2WD_MODE_AUTO_MAP ? "3D FRONTIER AUTO-MAP"
+                : (tm.r2wdMode == R2WD_MODE_TABLE ? "TABLE CLIFF GUARD AUTO"
+                : (tm.r2wdMode == R2WD_MODE_SEMI_AUTO ? "EYES-CLOSED AUTO ASSIST"
+                : "JOYSTICK LIVE | IO8:BOOST")));
   }
 
   canvas->setTextColor(C_MUTED);
