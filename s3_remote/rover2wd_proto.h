@@ -119,6 +119,50 @@ typedef struct {
   uint16_t crc16;
 } RoverToS3AuxSensors;
 
+#define R2WD_PC_SOF0               0xA5u
+#define R2WD_PC_SOF1               0x5Au
+#define R2WD_PC_VER                1u
+#define R2WD_PC_PKT_CMD            0x01u
+#define R2WD_PC_PKT_TUNING         0x02u
+
+#define R2WD_PC_CMD_ESTOP          (1u << 0)
+#define R2WD_PC_CMD_360_SCAN       (1u << 1)
+#define R2WD_PC_CMD_ZERO_ODOM      (1u << 2)
+#define R2WD_PC_CMD_USE_MAG        (1u << 4)
+
+typedef struct {
+  uint8_t  sof0;
+  uint8_t  sof1;
+  uint8_t  pkt_type;
+  uint8_t  version;
+  uint32_t seq;
+  uint8_t  mode;
+  uint8_t  cmd_flags;
+  float    linear_vel_mps;
+  float    angular_vel_radps;
+  int16_t  throttle_permille;
+  int16_t  steer_permille;
+  uint16_t crc16;
+} PcBridgeCmdPkt;
+
+typedef struct {
+  uint8_t  sof0;
+  uint8_t  sof1;
+  uint8_t  pkt_type;
+  uint8_t  version;
+  uint8_t  max_pwm_pct;
+  int8_t   left_trim_pct;
+  int8_t   right_trim_pct;
+  uint8_t  flags;
+  float    scurve_kp;
+  float    tof_pitch_deg;
+  float    wheel_separation_m;
+  uint16_t encoder_slots;
+  uint16_t emergency_stop_mm;
+  uint8_t  s3_peer_mac[6];
+  uint16_t crc16;
+} PcBridgeTuningPkt;
+
 #pragma pack(pop)
 
 static inline uint16_t rover2wd_crc16(const uint8_t* data, size_t len) {
@@ -141,5 +185,7 @@ static_assert(sizeof(S3ToRoverCmd) == 20, "S3ToRoverCmd must be 20 bytes");
 static_assert(sizeof(RoverToS3Telemetry) == 32, "RoverToS3Telemetry must be 32 bytes");
 static_assert(sizeof(RoverToS3TofGrid) == 82, "RoverToS3TofGrid must be 82 bytes");
 static_assert(sizeof(RoverToS3AuxSensors) == 16, "RoverToS3AuxSensors must be 16 bytes");
+static_assert(sizeof(PcBridgeCmdPkt) == 24, "PcBridgeCmdPkt must be 24 bytes");
+static_assert(sizeof(PcBridgeTuningPkt) == 32, "PcBridgeTuningPkt must be 32 bytes");
 }
 #endif

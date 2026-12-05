@@ -2,6 +2,7 @@
 #include <WiFi.h>
 #include <WiFiUdp.h>
 #include <HTTPClient.h>
+#include <WebServer.h>
 #include <esp_now.h>
 #include <esp_wifi.h>
 #include <ArduinoOTA.h>
@@ -361,6 +362,156 @@ void IRAM_ATTR onDtISR() {
 
 // ---------------- ESP-NOW Callbacks & Loop-Context RX Consumer ----------------
 volatile bool g_s3_wifi_active = false;
+static portMUX_TYPE s3CacheMux = portMUX_INITIALIZER_UNLOCKED;
+static uint8_t s3CacheTelem[sizeof(RoverToS3Telemetry)];
+static uint32_t s3CacheTelemMs = 0;
+static uint8_t s3CacheGrid[sizeof(RoverToS3TofGrid)];
+static uint32_t s3CacheGridMs = 0;
+static uint8_t s3CacheAux[sizeof(RoverToS3AuxSensors)];
+static uint32_t s3CacheAuxMs = 0;
+
+static portMUX_TYPE pcBridgeMux = portMUX_INITIALIZER_UNLOCKED;
+static PcBridgeCmdPkt pendingPcCmd;
+static bool hasPendingPcCmd = false;
+static PcBridgeTuningPkt pendingPcTune;
+static bool hasPendingPcTune = false;
+static volatile uint32_t g_lastUsbPcRxMs = 0;
+static int16_t pcCmdThrPm = 0;
+static int16_t pcCmdStrPm = 0;
+static unsigned long pcCmdUntilMs = 0;
+static uint8_t s3SavedEspCh = 1;
+static volatile uint8_t s3RestoreChPending = 0;
+
+static bool parsePcBridgeBytes(const uint8_t* raw, size_t len, bool fromUsb) {
+  if (!raw || len < 4u) return false;
+  if (raw[0] != R2WD_PC_SOF0 || raw[1] != R2WD_PC_SOF1 || raw[3] != R2WD_PC_VER) return false;
+  if (raw[2] == R2WD_PC_PKT_CMD && len >= sizeof(PcBridgeCmdPkt)) {
+    const PcBridgeCmdPkt* p = (const PcBridgeCmdPkt*)raw;
+    if (rover2wd_crc16(raw, sizeof(PcBridgeCmdPkt) - sizeof(uint16_t)) != p->crc16) return false;
+    portENTER_CRITICAL(&pcBridgeMux);
+    memcpy(&pendingPcCmd, p, sizeof(PcBridgeCmdPkt));
+    hasPendingPcCmd = true;
+    portEXIT_CRITICAL(&pcBridgeMux);
+    if (fromUsb) g_lastUsbPcRxMs = millis();
+    return true;
+  }
+  if (raw[2] == R2WD_PC_PKT_TUNING && len >= sizeof(PcBridgeTuningPkt)) {
+    const PcBridgeTuningPkt* t = (const PcBridgeTuningPkt*)raw;
+    if (rover2wd_crc16(raw, sizeof(PcBridgeTuningPkt) - sizeof(uint16_t)) != t->crc16) return false;
+    portENTER_CRITICAL(&pcBridgeMux);
+    memcpy(&pendingPcTune, t, sizeof(PcBridgeTuningPkt));
+    hasPendingPcTune = true;
+    portEXIT_CRITICAL(&pcBridgeMux);
+    if (fromUsb) g_lastUsbPcRxMs = millis();
+    return true;
+  }
+  return false;
+}
+
+static void processUsbPcSerial() {
+  static uint8_t sBuf[64];
+  static size_t sLen = 0;
+  int budget = 128;
+  while (Serial.available() > 0 && budget-- > 0) {
+    int c = Serial.read();
+    if (c < 0) break;
+    if (sLen >= sizeof(sBuf)) {
+      memmove(sBuf, sBuf + 1, sizeof(sBuf) - 1);
+      sLen = sizeof(sBuf) - 1;
+    }
+    sBuf[sLen++] = (uint8_t)c;
+    while (sLen >= 4u) {
+      if (sBuf[0] != R2WD_PC_SOF0) {
+        size_t skip = 1u;
+        while (skip < sLen && sBuf[skip] != R2WD_PC_SOF0) ++skip;
+        sLen -= skip;
+        if (sLen > 0u) memmove(sBuf, sBuf + skip, sLen);
+        continue;
+      }
+      if (sBuf[1] != R2WD_PC_SOF1 || sBuf[3] != R2WD_PC_VER) {
+        memmove(sBuf, sBuf + 1, --sLen);
+        continue;
+      }
+      size_t need = 0;
+      if (sBuf[2] == R2WD_PC_PKT_CMD) need = sizeof(PcBridgeCmdPkt);
+      else if (sBuf[2] == R2WD_PC_PKT_TUNING) need = sizeof(PcBridgeTuningPkt);
+      else {
+        memmove(sBuf, sBuf + 1, --sLen);
+        continue;
+      }
+      if (sLen < need) break;
+      if (parsePcBridgeBytes(sBuf, need, true)) {
+        sLen -= need;
+        if (sLen > 0u) memmove(sBuf, sBuf + need, sLen);
+      } else {
+        memmove(sBuf, sBuf + 1, --sLen);
+      }
+    }
+  }
+}
+
+static void drainPendingPcCommands(unsigned long now) {
+  PcBridgeCmdPkt cmd;
+  bool doCmd = false;
+  PcBridgeTuningPkt tune;
+  bool doTune = false;
+  portENTER_CRITICAL(&pcBridgeMux);
+  if (hasPendingPcCmd) {
+    memcpy(&cmd, &pendingPcCmd, sizeof(cmd));
+    hasPendingPcCmd = false;
+    doCmd = true;
+  }
+  if (hasPendingPcTune) {
+    memcpy(&tune, &pendingPcTune, sizeof(tune));
+    hasPendingPcTune = false;
+    doTune = true;
+  }
+  portEXIT_CRITICAL(&pcBridgeMux);
+
+  if (doTune) {
+    if (tune.max_pwm_pct >= 15 && tune.max_pwm_pct <= 95) {
+      telemetry.r2wdMaxPwmPct = tune.max_pwm_pct;
+      r2wdLocalPwmUntil = now + 900UL;
+    }
+    telemetry.r2wdUseMag = ((tune.flags & 0x01u) != 0);
+    r2wdLocalMagUntil = now + 1200UL;
+  }
+  if (doCmd) {
+    if ((cmd.cmd_flags & R2WD_PC_CMD_ESTOP) || cmd.mode == R2WD_MODE_ESTOP) {
+      telemetry.r2wdEStop = true;
+      telemetry.r2wdReturnHome = false;
+      pcCmdThrPm = 0;
+      pcCmdStrPm = 0;
+      pcCmdUntilMs = 0;
+      r2wdModeAuthoritativeUntil = now + 900UL;
+    } else {
+      telemetry.r2wdEStop = false;
+      telemetry.r2wdReturnHome = false;
+      if (cmd.mode <= R2WD_MODE_AUTO_MAP && cmd.mode != telemetry.r2wdMode) {
+        telemetry.r2wdMode = cmd.mode;
+        r2wdModeAuthoritativeUntil = now + 1200UL;
+      } else {
+        r2wdModeAuthoritativeUntil = max(r2wdModeAuthoritativeUntil, now + 600UL);
+      }
+      if (cmd.cmd_flags & R2WD_PC_CMD_360_SCAN) {
+        r2wdScan360Until = now + 900UL;
+      }
+      if (cmd.cmd_flags & R2WD_PC_CMD_USE_MAG) {
+        telemetry.r2wdUseMag = true;
+        r2wdLocalMagUntil = now + 1200UL;
+      }
+      if (abs((int)cmd.throttle_permille) > 5 || abs((int)cmd.steer_permille) > 5) {
+        pcCmdThrPm = constrain(cmd.throttle_permille, (int16_t)-1000, (int16_t)1000);
+        pcCmdStrPm = constrain(cmd.steer_permille, (int16_t)-1000, (int16_t)1000);
+        pcCmdUntilMs = now + 550UL;
+      } else if (fabsf(cmd.linear_vel_mps) > 0.01f || fabsf(cmd.angular_vel_radps) > 0.02f) {
+        pcCmdThrPm = (int16_t)constrain(lroundf((cmd.linear_vel_mps / 0.95f) * 1000.0f), -1000L, 1000L);
+        pcCmdStrPm = (int16_t)constrain(lroundf((cmd.angular_vel_radps / 4.20f) * 1000.0f), -1000L, 1000L);
+        pcCmdUntilMs = now + 550UL;
+      }
+    }
+  }
+}
 
 void setWifiChannelSafe(uint8_t ch, unsigned long now) {
   if (ch < 1 || ch > 14 || g_s3_wifi_active) return;
@@ -444,9 +595,16 @@ void processEspNowRxQueue(unsigned long now) {
 
       if (rt->wifi_channel >= 1 && rt->wifi_channel <= 14) {
         telemetry.r2wdWifiCh = rt->wifi_channel;
-        if (currentWifiCh != rt->wifi_channel) {
+        if (!g_s3_wifi_active && currentWifiCh != rt->wifi_channel) {
           setWifiChannelSafe(rt->wifi_channel, now);
         }
+      }
+      portENTER_CRITICAL(&s3CacheMux);
+      memcpy(s3CacheTelem, data, sizeof(RoverToS3Telemetry));
+      s3CacheTelemMs = now;
+      portEXIT_CRITICAL(&s3CacheMux);
+      if (Serial.availableForWrite() >= len) {
+        Serial.write(data, (size_t)len);
       }
       r2wdHopCh = currentWifiCh;
       last2wdChanHop = now;
@@ -506,6 +664,13 @@ void processEspNowRxQueue(unsigned long now) {
       telemetry.r2wdLinked = true;
       telemetry.last2wdTelemMs = now;
       last2wdAckTime = now;
+      portENTER_CRITICAL(&s3CacheMux);
+      memcpy(s3CacheGrid, data, sizeof(RoverToS3TofGrid));
+      s3CacheGridMs = now;
+      portEXIT_CRITICAL(&s3CacheMux);
+      if (Serial.availableForWrite() >= len) {
+        Serial.write(data, (size_t)len);
+      }
       r2wdHopCh = currentWifiCh;
       last2wdChanHop = now;
       continue;
@@ -525,6 +690,13 @@ void processEspNowRxQueue(unsigned long now) {
       telemetry.r2wdLinked = true;
       telemetry.last2wdTelemMs = now;
       last2wdAckTime = now;
+      portENTER_CRITICAL(&s3CacheMux);
+      memcpy(s3CacheAux, data, sizeof(RoverToS3AuxSensors));
+      s3CacheAuxMs = now;
+      portEXIT_CRITICAL(&s3CacheMux);
+      if (Serial.availableForWrite() >= len) {
+        Serial.write(data, (size_t)len);
+      }
       r2wdHopCh = currentWifiCh;
       last2wdChanHop = now;
       continue;
@@ -1156,9 +1328,15 @@ void setup() {
   WiFi.setSleep(false);
   esp_wifi_set_ps(WIFI_PS_NONE);
 
-  // Discover Rover / Router channel (in 2WD mode rover Wi-Fi is OFF and locked to ESP-NOW Ch 1)
-  int targetCh = 1;
+  // Discover Rover / Router channel (load saved NVS channel for 2WD ESP-NOW)
+  if (prefs.begin("s3remote", true)) {
+    uint8_t savedCh = prefs.getUChar("r2wdCh", 1);
+    prefs.end();
+    if (savedCh >= 1 && savedCh <= 13) s3SavedEspCh = savedCh;
+  }
+  int targetCh = s3SavedEspCh;
   if (telemetry.devMode != DEV_ROVER2WD) {
+    targetCh = 1;
     int nNets = WiFi.scanNetworks(false, false, false, 150);
     for (int i = 0; i < nNets; i++) {
       String s = WiFi.SSID(i);
@@ -1192,7 +1370,7 @@ void setup() {
   ArduinoOTA.setHostname("S3-Mecanum-Remote");
   ArduinoOTA.begin();
 
-  // Launch Core 0 non-blocking Wi-Fi + ROS2 Server Map Auto-Download Task
+  // Launch Core 0 non-blocking Wi-Fi + Telemetry Bridge + Server Map Sync Task
   xTaskCreatePinnedToCore(
     [](void*) {
       struct __attribute__((packed)) S3MapHdr {
@@ -1212,20 +1390,31 @@ void setup() {
       };
       static uint8_t rxBuf[28 + 1024];
       WiFiUDP udp;
+      WiFiUDP s3RelayUdp;
       HTTPClient http;
+      WebServer s3Http(80);
+      bool s3HttpStarted = false;
+      bool s3UdpStarted = false;
       String srvIp = S3_SERVER_FALLBACK;
+      bool hasDiscoveredPcIp = false;
       bool wifiTrying = false;
       bool bgOneShotDone = false;
       uint32_t wifiTryStart = 0;
+      uint32_t wifiRetryAfterMs = 0;
       uint32_t lastDiscoverMs = 0;
       uint32_t lastFetchMs = 0;
+      uint32_t lastUdpRelayMs = 0;
 
       for (;;) {
         const uint32_t nowMs = millis();
         const bool onServerMap = (ui.view == VIEW_R2WD_SERVER_MAP);
+        const bool usbPcActive = (g_lastUsbPcRxMs != 0UL) && ((nowMs - g_lastUsbPcRxMs) < 5000UL);
+        const bool wifiConfigured = (strlen(S3_WIFI_SSID) > 0) && (strcmp(S3_WIFI_SSID, "YOUR_WIFI_SSID") != 0);
+        const bool is2wd = (telemetry.devMode == DEV_ROVER2WD);
+        const bool wantBridgeWifi = is2wd && wifiConfigured && !usbPcActive && (nowMs >= wifiRetryAfterMs);
         const bool allowBgPull = (!bgOneShotDone && !telemetry.srvMapValid &&
                                   !telemetry.r2wdLinked && nowMs >= 8000UL);
-        const bool wantWifi = onServerMap || allowBgPull;
+        const bool wantWifi = onServerMap || wantBridgeWifi || allowBgPull;
         const bool connected = (WiFi.status() == WL_CONNECTED);
         telemetry.srvWifiConnected = connected && wantWifi;
 
@@ -1234,10 +1423,10 @@ void setup() {
             wifiTrying = false;
             WiFi.disconnect(false);
             g_s3_wifi_active = false;
-            setWifiChannelSafe(1, nowMs);
-            Serial.println("[MAP-SYNC] Wi-Fi OFF -> returned to ESP-NOW Ch 1");
+            s3RestoreChPending = is2wd ? s3SavedEspCh : 1;
+            Serial.println("[MAP-SYNC] Wi-Fi OFF -> returned to ESP-NOW");
           }
-          vTaskDelay(pdMS_TO_TICKS(150));
+          vTaskDelay(pdMS_TO_TICKS(120));
           continue;
         }
 
@@ -1246,6 +1435,82 @@ void setup() {
           wifiTrying = false;
           currentWifiCh = (uint8_t)WiFi.channel();
           telemetry.r2wdWifiCh = currentWifiCh;
+
+          if (!s3HttpStarted) {
+            s3Http.on("/status", HTTP_GET, [&s3Http]() {
+              s3Http.sendHeader("Access-Control-Allow-Origin", "*");
+              const IPAddress ip = WiFi.localIP();
+              char jbuf[256];
+              snprintf(
+                  jbuf,
+                  sizeof(jbuf),
+                  "{\"ok\":true,\"hostname\":\"rover2wd_s3\",\"ip\":\"%u.%u.%u.%u\",\"rover_linked\":%s,"
+                  "\"wifi_channel\":%u,\"mode\":%u}",
+                  ip[0], ip[1], ip[2], ip[3],
+                  telemetry.r2wdLinked ? "true" : "false",
+                  (unsigned)WiFi.channel(),
+                  (unsigned)telemetry.r2wdMode);
+              s3Http.send(200, "application/json", jbuf);
+            });
+            s3Http.on("/telemetry.bin", HTTP_GET, [&s3Http]() {
+              s3Http.sendHeader("Access-Control-Allow-Origin", "*");
+              s3Http.sendHeader("Cache-Control", "no-store");
+              uint8_t outBuf[sizeof(RoverToS3Telemetry) + sizeof(RoverToS3TofGrid) + sizeof(RoverToS3AuxSensors)];
+              size_t outLen = 0;
+              const uint32_t tNow = millis();
+              portENTER_CRITICAL(&s3CacheMux);
+              const bool telemFresh = (s3CacheTelemMs != 0UL) && ((tNow - s3CacheTelemMs) < 2000UL);
+              const bool gridFresh = (s3CacheGridMs != 0UL) && ((tNow - s3CacheGridMs) < 2500UL);
+              const bool auxFresh = (s3CacheAuxMs != 0UL) && ((tNow - s3CacheAuxMs) < 2500UL);
+              if (telemFresh) {
+                memcpy(outBuf + outLen, s3CacheTelem, sizeof(RoverToS3Telemetry));
+                outLen += sizeof(RoverToS3Telemetry);
+                if (gridFresh) {
+                  memcpy(outBuf + outLen, s3CacheGrid, sizeof(RoverToS3TofGrid));
+                  outLen += sizeof(RoverToS3TofGrid);
+                }
+                if (auxFresh) {
+                  memcpy(outBuf + outLen, s3CacheAux, sizeof(RoverToS3AuxSensors));
+                  outLen += sizeof(RoverToS3AuxSensors);
+                }
+              }
+              portEXIT_CRITICAL(&s3CacheMux);
+              if (outLen == 0) {
+                s3Http.send(204, "text/plain", "");
+              } else {
+                s3Http.send_P(200, "application/octet-stream", (const char*)outBuf, outLen);
+              }
+            });
+            s3Http.on("/cmd", HTTP_POST, [&s3Http]() {
+              s3Http.sendHeader("Access-Control-Allow-Origin", "*");
+              const String& body = s3Http.arg("plain");
+              const bool ok = parsePcBridgeBytes((const uint8_t*)body.c_str(), body.length(), false);
+              s3Http.send(ok ? 200 : 400, "application/json", ok ? "{\"ok\":true}" : "{\"ok\":false}");
+            });
+            s3Http.begin();
+            s3HttpStarted = true;
+          }
+          if (!s3UdpStarted) {
+            if (s3RelayUdp.begin(14550)) {
+              s3UdpStarted = true;
+            }
+          }
+
+          s3Http.handleClient();
+
+          if (s3UdpStarted) {
+            uint8_t udpBuf[96];
+            for (int iter = 0; iter < 6; ++iter) {
+              int plen = s3RelayUdp.parsePacket();
+              if (plen <= 0) break;
+              int rlen = s3RelayUdp.read(udpBuf, sizeof(udpBuf));
+              if (rlen > 0 && parsePcBridgeBytes(udpBuf, (size_t)rlen, false)) {
+                srvIp = s3RelayUdp.remoteIP().toString();
+                hasDiscoveredPcIp = true;
+                snprintf(telemetry.srvIpStr, sizeof(telemetry.srvIpStr), "%s", srvIp.c_str());
+              }
+            }
+          }
 
           if (lastDiscoverMs == 0 || (nowMs - lastDiscoverMs) >= 15000UL) {
             lastDiscoverMs = nowMs;
@@ -1263,33 +1528,74 @@ void setup() {
                   jbuf[n] = '\0';
                   if (strstr(jbuf, "rover2wd_dashboard") != nullptr) {
                     srvIp = udp.remoteIP().toString();
+                    hasDiscoveredPcIp = true;
                     snprintf(telemetry.srvIpStr, sizeof(telemetry.srvIpStr), "%s", srvIp.c_str());
                     break;
                   }
                 }
+                s3Http.handleClient();
                 vTaskDelay(pdMS_TO_TICKS(10));
               }
               udp.stop();
             }
           }
 
-          const uint32_t intervalMs = onServerMap ? 1000UL : 3000UL;
-          if ((nowMs - lastFetchMs) >= intervalMs) {
+          if (s3UdpStarted && (hasDiscoveredPcIp || srvIp.length() > 0) && (nowMs - lastUdpRelayMs) >= 65UL) {
+            lastUdpRelayMs = nowMs;
+            uint8_t tCopy[sizeof(RoverToS3Telemetry)];
+            uint8_t gCopy[sizeof(RoverToS3TofGrid)];
+            uint8_t aCopy[sizeof(RoverToS3AuxSensors)];
+            bool sendT = false, sendG = false, sendA = false;
+            portENTER_CRITICAL(&s3CacheMux);
+            if (s3CacheTelemMs != 0UL && (nowMs - s3CacheTelemMs) < 2000UL) {
+              memcpy(tCopy, s3CacheTelem, sizeof(tCopy));
+              sendT = true;
+            }
+            if (s3CacheGridMs != 0UL && (nowMs - s3CacheGridMs) < 2500UL) {
+              memcpy(gCopy, s3CacheGrid, sizeof(gCopy));
+              sendG = true;
+            }
+            if (s3CacheAuxMs != 0UL && (nowMs - s3CacheAuxMs) < 2500UL) {
+              memcpy(aCopy, s3CacheAux, sizeof(aCopy));
+              sendA = true;
+            }
+            portEXIT_CRITICAL(&s3CacheMux);
+            IPAddress dstIp;
+            if (sendT && dstIp.fromString(srvIp)) {
+              s3RelayUdp.beginPacket(dstIp, 14551);
+              s3RelayUdp.write(tCopy, sizeof(tCopy));
+              s3RelayUdp.endPacket();
+              if (sendG) {
+                s3RelayUdp.beginPacket(dstIp, 14551);
+                s3RelayUdp.write(gCopy, sizeof(gCopy));
+                s3RelayUdp.endPacket();
+              }
+              if (sendA) {
+                s3RelayUdp.beginPacket(dstIp, 14551);
+                s3RelayUdp.write(aCopy, sizeof(aCopy));
+                s3RelayUdp.endPacket();
+              }
+            }
+          }
+
+          const uint32_t intervalMs = onServerMap ? 1000UL : 4000UL;
+          if ((onServerMap || !telemetry.srvMapValid) && (nowMs - lastFetchMs) >= intervalMs) {
             lastFetchMs = nowMs;
             String url = "http://" + srvIp + ":" + String(S3_SERVER_PORT) + "/api/s3_map";
-            http.setTimeout(1200);
+            http.setTimeout(900);
             if (http.begin(url)) {
               int code = http.GET();
               if (code == HTTP_CODE_OK && http.getSize() == (int)sizeof(rxBuf)) {
                 WiFiClient *stream = http.getStreamPtr();
                 size_t got = 0;
                 uint32_t rdStart = millis();
-                while (got < sizeof(rxBuf) && (millis() - rdStart) < 800UL) {
+                while (got < sizeof(rxBuf) && (millis() - rdStart) < 700UL) {
                   int avail = stream->available();
                   if (avail > 0) {
                     int chunk = stream->readBytes(rxBuf + got, min((size_t)avail, sizeof(rxBuf) - got));
                     if (chunk > 0) got += (size_t)chunk;
                   } else {
+                    s3Http.handleClient();
                     vTaskDelay(pdMS_TO_TICKS(5));
                   }
                 }
@@ -1314,21 +1620,24 @@ void setup() {
               http.end();
             }
           }
-          if (!onServerMap && telemetry.srvMapValid) {
+          if (!is2wd && !onServerMap && telemetry.srvMapValid) {
             bgOneShotDone = true;
             WiFi.disconnect(false);
             g_s3_wifi_active = false;
-            setWifiChannelSafe(1, nowMs);
+            s3RestoreChPending = 1;
             Serial.println("[MAP-SYNC] One-shot map synced -> returned to ESP-NOW Ch 1");
           }
+          vTaskDelay(pdMS_TO_TICKS(15));
+          continue;
         } else if (wifiTrying) {
           if ((nowMs - wifiTryStart) >= 6500UL) {
             wifiTrying = false;
             if (!onServerMap) bgOneShotDone = true;
+            wifiRetryAfterMs = nowMs + 18000UL;
             WiFi.disconnect(false);
             g_s3_wifi_active = false;
-            setWifiChannelSafe(1, nowMs);
-            Serial.println("[MAP-SYNC] Wi-Fi 'Ayush' unavailable -> parked on ESP-NOW Ch 1");
+            s3RestoreChPending = is2wd ? s3SavedEspCh : 1;
+            Serial.println("[MAP-SYNC] Wi-Fi 'Ayush' unavailable -> parked on ESP-NOW");
           }
         } else {
           wifiTrying = true;
@@ -1336,13 +1645,13 @@ void setup() {
           wifiTryStart = nowMs;
           WiFi.setTxPower(WIFI_POWER_11dBm);
           WiFi.begin(S3_WIFI_SSID, S3_WIFI_PASS);
-          Serial.printf("[MAP-SYNC] Connecting Wi-Fi '%s' for PC map sync...\n", S3_WIFI_SSID);
+          Serial.printf("[MAP-SYNC] Connecting Wi-Fi '%s' for S3 Bridge...\n", S3_WIFI_SSID);
         }
-        vTaskDelay(pdMS_TO_TICKS(150));
+        vTaskDelay(pdMS_TO_TICKS(100));
       }
     },
     "s3_map_sync",
-    8192,
+    10240,
     nullptr,
     1,
     nullptr,
@@ -1363,6 +1672,22 @@ void loop() {
 
   // Drain ESP-NOW RX queue safely in loop() context (peer locking, channel lock, telemetry updates)
   processEspNowRxQueue(now);
+  processUsbPcSerial();
+  drainPendingPcCommands(now);
+  if (s3RestoreChPending != 0 && !g_s3_wifi_active) {
+    uint8_t rc = s3RestoreChPending;
+    s3RestoreChPending = 0;
+    setWifiChannelSafe(rc, now);
+    r2wdHopCh = rc;
+    last2wdChanHop = now;
+  }
+  if (g_s3_wifi_active && telemetry.srvWifiConnected && currentWifiCh >= 1 && currentWifiCh <= 13 && currentWifiCh != s3SavedEspCh) {
+    s3SavedEspCh = currentWifiCh;
+    if (prefs.begin("s3remote", false)) {
+      prefs.putUChar("r2wdCh", s3SavedEspCh);
+      prefs.end();
+    }
+  }
 
   // High-rate polling backup for continuous quadrature encoder
   if (telemetry.encMode == 2) {
@@ -2274,6 +2599,12 @@ void loop() {
       } else {
         thrPm = (int16_t)cmdY * 10;
         strPm = (int16_t)cmdX * 10;
+      }
+      if (thrPm == 0 && strPm == 0 && now < pcCmdUntilMs) {
+        thrPm = pcCmdThrPm;
+        strPm = pcCmdStrPm;
+      } else if (thrPm != 0 || strPm != 0) {
+        pcCmdUntilMs = 0;
       }
     }
 
